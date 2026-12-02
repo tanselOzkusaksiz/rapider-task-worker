@@ -171,6 +171,7 @@ function extractWorkItemImageUrls(workItem, events = []) {
     if (!ev) continue;
     if (typeof ev.data === 'string') scanText(ev.data);
     else if (ev.data && typeof ev.data === 'object') {
+      scanText(ev.data.bodyMarkdown);
       scanText(ev.data.messageMarkdown);
       scanText(ev.data.content);
       scanText(ev.data.comment);
@@ -186,7 +187,7 @@ function extractWorkItemImageUrls(workItem, events = []) {
  * @param {Record<string, any>} workItem
  * @returns {string[]}
  */
-function extractAttachedProjectFileIds(workItem) {
+function extractAttachedProjectFileIds(workItem, events = []) {
   const ids = new Set();
   const srcIds = workItem?.source?.attachmentFileIds;
   if (Array.isArray(srcIds)) {
@@ -196,12 +197,70 @@ function extractAttachedProjectFileIds(workItem) {
   }
   if (Array.isArray(workItem?.contextRefs)) {
     for (const ref of workItem.contextRefs) {
-      if (ref && ref.type === 'projectFile' && typeof ref.id === 'string' && ref.id.trim()) {
-        ids.add(ref.id.trim());
+      if (ref && ref.type === 'projectFile') {
+        const id = String(ref.fileId || ref.id || '').trim();
+        if (id && !id.includes('/')) ids.add(id);
       }
     }
   }
+  for (const ev of events || []) {
+    const evAtts = ev?.data?.attachments ?? ev?.data?.attachedFiles ?? ev?.data?.files;
+    if (!Array.isArray(evAtts)) continue;
+    for (const att of evAtts) {
+      if (!att || typeof att !== 'object') continue;
+      const id = String(att.fileId || att.id || '').trim();
+      if (id && !id.includes('/')) ids.add(id);
+    }
+  }
   return Array.from(ids);
+}
+
+/**
+ * Collects private S3 keys referenced via `rapider-private-file://{s3Key}`, `/rapider-private-file/{s3Key}`,
+ * or `contextRefs[].path` / `events[].data.attachments[].path`.
+ */
+function extractRapiderPrivateFileKeys(workItem, events = []) {
+  const keys = new Set();
+  const scanText = (text) => {
+    if (!text || typeof text !== 'string') return;
+    const regex = /(?:rapider-private-file:\/\/|\/rapider-private-file\/)([^\s)"'<>]+)/gi;
+    let m;
+    while ((m = regex.exec(text)) !== null) {
+      const k = String(m[1] || '').trim().replace(/^\/+/, '');
+      if (k && k.includes('/')) keys.add(k);
+    }
+  };
+
+  scanText(workItem?.bodyMarkdown);
+  scanText(workItem?.summary);
+  scanText(workItem?.source?.exactUserRequest);
+  if (Array.isArray(workItem?.contextRefs)) {
+    for (const ref of workItem.contextRefs) {
+      if (ref && typeof ref.path === 'string' && ref.path.trim()) {
+        keys.add(ref.path.trim().replace(/^rapider-private-file:\/\//i, '').replace(/^\/+/, ''));
+      }
+    }
+  }
+  for (const ev of events || []) {
+    if (!ev) continue;
+    if (typeof ev.data === 'string') {
+      scanText(ev.data);
+    } else if (ev.data && typeof ev.data === 'object') {
+      scanText(ev.data.bodyMarkdown);
+      scanText(ev.data.messageMarkdown);
+      scanText(ev.data.content);
+      scanText(ev.data.comment);
+      const evAtts = ev.data.attachments ?? ev.data.attachedFiles ?? ev.data.files;
+      if (Array.isArray(evAtts)) {
+        for (const att of evAtts) {
+          if (att && typeof att.path === 'string' && att.path.trim()) {
+            keys.add(att.path.trim().replace(/^rapider-private-file:\/\//i, '').replace(/^\/+/, ''));
+          }
+        }
+      }
+    }
+  }
+  return Array.from(keys);
 }
 
 /**
@@ -211,22 +270,29 @@ function extractAttachedProjectFileIds(workItem) {
 async function downloadWorkItemAttachments({
   workItemId,
   projectFileIds,
+  privateS3Keys = [],
   imageUrls,
   backendUrl,
   projectToken,
 }) {
   const downloadedPaths = [];
-  if ((!projectFileIds || !projectFileIds.length) && (!imageUrls || !imageUrls.length)) {
+  if (
+    (!projectFileIds || !projectFileIds.length) &&
+    (!privateS3Keys || !privateS3Keys.length) &&
+    (!imageUrls || !imageUrls.length)
+  ) {
     return downloadedPaths;
   }
 
   const taskDir = path.join(TASK_ATTACHMENTS_DIR, String(workItemId));
   fs.mkdirSync(taskDir, { recursive: true });
+  const downloadedS3Keys = new Set();
 
-  // 1. Download ProjectFiles via /project-files/:id + /project-files/get-file-content/:id
+  // 1. Download ProjectFiles via /project-files/:id + /project-files/get-file-content/:id (or private S3 signed URL fallback)
   for (const fileId of projectFileIds || []) {
     try {
       let fileName = `project-file-${fileId}`;
+      let metaPath = '';
       const metaRes = await fetchWithRetry(`${backendUrl}/project-files/${encodeURIComponent(fileId)}`, {
         headers: { Authorization: projectToken },
       });
@@ -234,9 +300,16 @@ async function downloadWorkItemAttachments({
         const meta = await metaRes.json().catch(() => ({}));
         if (meta && meta.name) {
           fileName = path.basename(String(meta.name)).replace(/[^a-zA-Z0-9._-]/g, '_');
+          if (meta.extension && !fileName.toLowerCase().endsWith(`.${String(meta.extension).toLowerCase()}`)) {
+            fileName = `${fileName}.${String(meta.extension).replace(/^\./, '')}`;
+          }
+        }
+        if (meta && typeof meta.path === 'string' && meta.path.trim()) {
+          metaPath = meta.path.trim();
         }
       }
 
+      let saved = false;
       const contentRes = await fetchWithRetry(
         `${backendUrl}/project-files/get-file-content/${encodeURIComponent(fileId)}`,
         { headers: { Authorization: projectToken } }
@@ -247,10 +320,64 @@ async function downloadWorkItemAttachments({
           const dest = path.join(taskDir, fileName);
           fs.writeFileSync(dest, buf);
           downloadedPaths.push(dest);
+          saved = true;
         }
+      }
+
+      if (!saved) {
+        const signedRes = await fetchWithRetry(
+          `${backendUrl}/file-management/private-download-url/${encodeURIComponent(fileId)}`,
+          { headers: { Authorization: projectToken } }
+        );
+        if (signedRes.ok) {
+          const signedPayload = await signedRes.json().catch(() => ({}));
+          if (signedPayload && signedPayload.downloadUrl) {
+            const fileRes = await fetchWithRetry(signedPayload.downloadUrl);
+            if (fileRes.ok) {
+              const buf = Buffer.from(await fileRes.arrayBuffer());
+              if (buf.length > 0) {
+                const dest = path.join(taskDir, fileName);
+                fs.writeFileSync(dest, buf);
+                downloadedPaths.push(dest);
+                saved = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (saved && metaPath) {
+        downloadedS3Keys.add(metaPath);
       }
     } catch (err) {
       console.warn(`[FetchTasks] Warning: could not download ProjectFile ${fileId}: ${err.message}`);
+    }
+  }
+
+  // 1b. Download any remaining rapider-private-file://{s3Key} refs not already fetched via ProjectFile ID
+  for (const s3Key of privateS3Keys || []) {
+    if (!s3Key || downloadedS3Keys.has(s3Key)) continue;
+    try {
+      const signedRes = await fetchWithRetry(
+        `${backendUrl}/file-management/private-download-url/${encodeURIComponent(s3Key)}`,
+        { headers: { Authorization: projectToken } }
+      );
+      if (!signedRes.ok) continue;
+      const signedPayload = await signedRes.json().catch(() => ({}));
+      if (!signedPayload || !signedPayload.downloadUrl) continue;
+      const fileRes = await fetchWithRetry(signedPayload.downloadUrl);
+      if (!fileRes.ok) continue;
+      const buf = Buffer.from(await fileRes.arrayBuffer());
+      if (buf.length > 0) {
+        const rawBase = path.basename(s3Key.split('?')[0]) || `private-file-${downloadedPaths.length + 1}`;
+        const safeBase = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const dest = path.join(taskDir, safeBase);
+        fs.writeFileSync(dest, buf);
+        downloadedPaths.push(dest);
+        downloadedS3Keys.add(s3Key);
+      }
+    } catch (err) {
+      console.warn(`[FetchTasks] Warning: could not download private S3 key ${s3Key}: ${err.message}`);
     }
   }
 
@@ -547,13 +674,15 @@ async function fetchAndValidateTasks(options = {}) {
     }
 
     const exactUserRequest = extractExactUserRequest(wi);
-    const attachmentFileIds = extractAttachedProjectFileIds(wi);
+    const attachmentFileIds = extractAttachedProjectFileIds(wi, eventsThread);
+    const privateS3Keys = extractRapiderPrivateFileKeys(wi, eventsThread);
     const imageUrls = extractWorkItemImageUrls(wi, eventsThread);
 
     const localAttachmentPaths = pToken
       ? await downloadWorkItemAttachments({
           workItemId: wi.id,
           projectFileIds: attachmentFileIds,
+          privateS3Keys,
           imageUrls,
           backendUrl: creds.backendUrl,
           projectToken: pToken,
@@ -568,7 +697,7 @@ async function fetchAndValidateTasks(options = {}) {
       ...eventsThread.map((e) =>
         typeof e.data === 'string'
           ? e.data
-          : e.data?.messageMarkdown || e.data?.content || e.data?.comment || ''
+          : e.data?.bodyMarkdown || e.data?.messageMarkdown || e.data?.content || e.data?.comment || ''
       ),
     ]
       .filter(Boolean)
