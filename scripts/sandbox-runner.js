@@ -25,16 +25,35 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 
+const { parseEnvFile } = require('./rapider-api-auth');
+
 const WORKER_ROOT = path.resolve(__dirname, '..');
 const MONOREPO_ROOT = path.resolve(WORKER_ROOT, '..');
 
-const DEFAULT_TASK_WORKER_MODEL = 'gemini-3.8-flash-medium';
+const DEFAULT_TASK_WORKER_MODEL = 'gemini-4-hydrogen-high';
 
 function sanitizeModelId(raw) {
   if (raw === undefined || raw === null) return null;
   const trimmed = String(raw).trim();
   if (!trimmed) return null;
-  return /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$/.test(trimmed) ? trimmed : null;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$/.test(trimmed)) return null;
+  if (/^gemini-3\.8-flash(?:-[a-z0-9._-]+)?$/i.test(trimmed)) {
+    return DEFAULT_TASK_WORKER_MODEL;
+  }
+  return trimmed;
+}
+
+function readConfiguredTaskWorkerModel() {
+  const fromEnv =
+    sanitizeModelId(process.env.TASK_WORKER_MODEL) ||
+    sanitizeModelId(process.env.AGY_MODEL);
+  if (fromEnv) return fromEnv;
+  const dotEnv = parseEnvFile(path.join(WORKER_ROOT, '.env'));
+  return (
+    sanitizeModelId(dotEnv.TASK_WORKER_MODEL) ||
+    sanitizeModelId(dotEnv.AGY_MODEL) ||
+    DEFAULT_TASK_WORKER_MODEL
+  );
 }
 
 function resolveCanonicalPath(targetPath) {
@@ -321,9 +340,7 @@ function runInOsSandbox({
       : resolvedAgyBin;
     const effectiveModel =
       sanitizeModelId(model) ||
-      sanitizeModelId(process.env.TASK_WORKER_MODEL) ||
-      sanitizeModelId(process.env.AGY_MODEL) ||
-      DEFAULT_TASK_WORKER_MODEL;
+      readConfiguredTaskWorkerModel();
     const effectivePrompt =
       promptText ||
       'Read AGENTS.md and TASK_BRIEF.md, execute the assigned Workspace task, save deliverables to ../output/deliverables/, and write ../output/task-outcome.json.';
@@ -547,6 +564,7 @@ function runInOsSandbox({
 module.exports = {
   DEFAULT_TASK_WORKER_MODEL,
   sanitizeModelId,
+  readConfiguredTaskWorkerModel,
   resolveCanonicalPath,
   resolveAgyBinary,
   buildDarwinSeatbeltProfile,

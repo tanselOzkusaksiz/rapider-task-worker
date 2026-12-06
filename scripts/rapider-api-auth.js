@@ -34,8 +34,8 @@ function parseEnvFile(filePath) {
       const eqIdx = trimmed.indexOf('=');
       if (eqIdx <= 0) continue;
       const key = trimmed.slice(0, eqIdx).trim();
-      const val = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '');
-      result[key] = val;
+      const val = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '').trim();
+      if (val !== '') result[key] = val;
     }
   } catch (_) {}
   return result;
@@ -114,9 +114,13 @@ function loadCredentials() {
  */
 function loadSpacesCredentialsFromEnv() {
   const serverEnvPath = path.resolve(WORKER_ROOT, '../rapider-server/rappider/.server.env');
+  const harnessEnvPath = path.resolve(WORKER_ROOT, '../rapider-app-harness/.env');
+  const appsDevEnvPath = path.resolve(WORKER_ROOT, '../rapider-apps/rapider-apps-development/.env');
   const localEnvPath = path.resolve(WORKER_ROOT, '.env');
   const fileVars = {
     ...parseEnvFile(serverEnvPath),
+    ...parseEnvFile(harnessEnvPath),
+    ...parseEnvFile(appsDevEnvPath),
     ...parseEnvFile(localEnvPath),
   };
 

@@ -50,6 +50,7 @@ const { stageTaskSandbox } = require('./stage-task-sandbox');
 const {
   DEFAULT_TASK_WORKER_MODEL,
   sanitizeModelId,
+  readConfiguredTaskWorkerModel,
   runInOsSandbox,
 } = require('./sandbox-runner');
 const { harvestSandboxResults } = require('./harvest-repo-changes');
@@ -101,9 +102,7 @@ class IsolatedTaskOrchestrator {
     this.sandboxRetentionCount =
       Number(options.sandboxRetentionCount || process.env.SANDBOX_RETENTION_COUNT) || 20;
     this.defaultModel =
-      sanitizeModelId(
-        options.initialModel || process.env.TASK_WORKER_MODEL || process.env.AGY_MODEL
-      ) || DEFAULT_TASK_WORKER_MODEL;
+      sanitizeModelId(options.initialModel) || readConfiguredTaskWorkerModel();
     this.syncStartupModel = Boolean(
       options.syncStartupModel && sanitizeModelId(options.initialModel)
     );

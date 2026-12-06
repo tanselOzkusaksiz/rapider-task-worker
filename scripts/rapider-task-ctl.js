@@ -10,7 +10,7 @@
  * Usage:
  *   node scripts/rapider-task-ctl.js status
  *   node scripts/rapider-task-ctl.js set-concurrency 10
- *   node scripts/rapider-task-ctl.js set-model gemini-3.8-flash-medium
+ *   node scripts/rapider-task-ctl.js set-model gemini-4-hydrogen-high
  *   node scripts/rapider-task-ctl.js set-task-model <workItemId> <modelId|default>
  *   node scripts/rapider-task-ctl.js pause
  *   node scripts/rapider-task-ctl.js hard-pause
@@ -81,7 +81,7 @@ async function main() {
     console.log(
       `State: ${overview.state.hardPaused ? 'HARD PAUSED' : overview.state.paused ? 'PAUSED' : 'RUNNING'} | ` +
         `Active: ${overview.metrics.activeCount}/${overview.metrics.maxConcurrent} | ` +
-        `Default Model: ${overview.state.defaultModel || 'gemini-3.8-flash-medium'} | ` +
+        `Default Model: ${overview.state.defaultModel || 'gemini-4-hydrogen-high'} | ` +
         `Queued: ${overview.metrics.totalQueuedCount} | ` +
         `Online Workers: ${overview.metrics.onlineWorkersCount}`
     );
@@ -90,7 +90,7 @@ async function main() {
       console.log('  (none)');
     } else {
       for (const t of overview.activeTasks) {
-        const modelLabel = t.execution?.resolvedModel || t.preferredModel || overview.state.defaultModel || 'gemini-3.8-flash-medium';
+        const modelLabel = t.execution?.resolvedModel || t.preferredModel || overview.state.defaultModel || 'gemini-4-hydrogen-high';
         console.log(`  * [${t.id}] ${t.title} (${t.workspaceName}) — worker=${t.execution?.workerId || 'n/a'} | model=${modelLabel}`);
       }
     }

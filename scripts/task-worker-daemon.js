@@ -32,7 +32,12 @@ const {
 const { patchWorkItemTask } = require('./patch-workitem-task');
 const { generateIterationLog } = require('./generate-iteration-logs');
 const { DEFAULT_SCOPE_REJECTION_REPLY } = require('./security-and-scope-guardrail');
-const { DEFAULT_TASK_WORKER_MODEL, sanitizeModelId } = require('./sandbox-runner');
+const {
+  DEFAULT_TASK_WORKER_MODEL,
+  sanitizeModelId,
+  readConfiguredTaskWorkerModel,
+  resolveAgyBinary,
+} = require('./sandbox-runner');
 
 const WORKER_ROOT = path.resolve(__dirname, '..');
 
@@ -135,12 +140,11 @@ async function runBatchDrainCycle({
           const activation = await activateWorkspaceRepo(task.projectId, { workItem: task });
 
           const prompt = buildHeadlessAgentPrompt(task, activation);
-          const cliBin = process.env.AGY_BIN || 'agy';
+          const cliBin = resolveAgyBinary();
           const taskModel =
             sanitizeModelId(task.preferredModel) ||
             sanitizeModelId(defaultModel) ||
-            sanitizeModelId(process.env.TASK_WORKER_MODEL) ||
-            DEFAULT_TASK_WORKER_MODEL;
+            readConfiguredTaskWorkerModel();
           execFileSync(cliBin, ['--model', taskModel, '-p', prompt], {
             cwd: WORKER_ROOT,
             stdio: 'inherit',
