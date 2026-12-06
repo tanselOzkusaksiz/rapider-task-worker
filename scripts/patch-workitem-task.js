@@ -295,6 +295,7 @@ async function patchWorkItemTask(options = {}) {
     title: existingWorkItem.title || queueEntry?.title || 'Workspace Task',
     taskCategory: options.category || (mapping.status === 'rejected' ? 'guardrail_rejected' : 'workspace_task'),
     status: mapping.status,
+    model: options.model || queueEntry?.preferredModel || process.env.TASK_WORKER_MODEL || null,
     needsAttention: mapping.needsAttention,
     outcome: outcomeText,
     attachedFiles: uploadedRefs.map((r) => ({ id: r.id, name: r.name, mimeType: r.mimeType })),
@@ -347,6 +348,7 @@ if (require.main === module) {
     outcome: getArg('outcome'),
     attachFiles: getArg('attach') || getArg('files'),
     category: getArg('category'),
+    model: getArg('model'),
     attachmentAnalysis: getArg('attachment-analysis') || getArg('image-analysis'),
   }).catch((err) => {
     console.error(`[PatchTask] Fatal error: ${err.message}`);

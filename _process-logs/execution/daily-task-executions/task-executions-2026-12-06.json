@@ -1,0 +1,87 @@
+{
+  "date": "2026-12-06",
+  "updatedAt": "2026-12-06T21:46:34.067Z",
+  "totals": {
+    "totalProcessed": 3,
+    "resolved": 3,
+    "pendingClarification": 0,
+    "failed": 0,
+    "rejected": 0
+  },
+  "byModel": {
+    "gemini-4-hydrogen-high": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "gemini-4-argon-high": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "claude-opus-5-5-medium": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    }
+  },
+  "executions": [
+    {
+      "workItemId": "wi-fast-1",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo Workspace",
+      "title": "Summarize Pipeline",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": false,
+      "outcome": "Done fast",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-06T21:46:32.272Z",
+      "hourUtc": "21"
+    },
+    {
+      "workItemId": "wi-inherit-default",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Inherit Live Default",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-argon-high",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-06T21:46:34.040Z",
+      "hourUtc": "21"
+    },
+    {
+      "workItemId": "wi-task-override",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Task Specific Override",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "claude-opus-5-5-medium",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-06T21:46:34.067Z",
+      "hourUtc": "21"
+    }
+  ]
+}

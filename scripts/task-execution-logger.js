@@ -47,6 +47,7 @@ function loadDailyLog(dateStr) {
       failed: 0,
       rejected: 0,
     },
+    byModel: {},
     executions: [],
   };
 }
@@ -59,14 +60,29 @@ function recomputeTotals(executions = []) {
     failed: 0,
     rejected: 0,
   };
+  const byModel = {};
   for (const ex of executions) {
     const st = String(ex.status || '').toLowerCase();
-    if (st === 'resolved' || st === 'completed') totals.resolved++;
-    else if (st === 'pending') totals.pendingClarification++;
-    else if (st === 'failed') totals.failed++;
-    else if (st === 'rejected') totals.rejected++;
+    const modelKey = ex.model || ex.resolvedModel || 'unspecified';
+    if (!byModel[modelKey]) {
+      byModel[modelKey] = { total: 0, resolved: 0, failed: 0, pending: 0, rejected: 0 };
+    }
+    byModel[modelKey].total++;
+    if (st === 'resolved' || st === 'completed') {
+      totals.resolved++;
+      byModel[modelKey].resolved++;
+    } else if (st === 'pending') {
+      totals.pendingClarification++;
+      byModel[modelKey].pending++;
+    } else if (st === 'failed') {
+      totals.failed++;
+      byModel[modelKey].failed++;
+    } else if (st === 'rejected') {
+      totals.rejected++;
+      byModel[modelKey].rejected++;
+    }
   }
-  return totals;
+  return { totals, byModel };
 }
 
 /**
@@ -79,6 +95,8 @@ function recomputeTotals(executions = []) {
  *   title?: string,
  *   taskCategory?: string,
  *   status: string,
+ *   model?: string | null,
+ *   resolvedModel?: string | null,
  *   needsAttention?: boolean,
  *   outcome?: string,
  *   attachedFiles?: Array<{ id?: string, name: string, mimeType?: string }>,
@@ -100,6 +118,7 @@ function recordTaskExecution(entry) {
     title: entry.title || 'Workspace Task',
     taskCategory: entry.taskCategory || 'workspace_task',
     status: entry.status,
+    model: entry.model || entry.resolvedModel || null,
     needsAttention: Boolean(entry.needsAttention),
     outcome: entry.outcome || '',
     attachedFiles: Array.isArray(entry.attachedFiles) ? entry.attachedFiles : [],
@@ -120,7 +139,9 @@ function recordTaskExecution(entry) {
   }
 
   daily.updatedAt = new Date().toISOString();
-  daily.totals = recomputeTotals(daily.executions);
+  const aggregated = recomputeTotals(daily.executions);
+  daily.totals = aggregated.totals;
+  daily.byModel = aggregated.byModel;
 
   fs.writeFileSync(getDailyLogPath(dateStr), JSON.stringify(daily, null, 2), 'utf8');
   updateRollingSummary();

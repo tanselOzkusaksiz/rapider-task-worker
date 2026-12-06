@@ -55,6 +55,7 @@ const {
 } = require('./sandbox-runner');
 const { harvestSandboxResults } = require('./harvest-repo-changes');
 const { uploadTaskArtifacts } = require('./upload-task-artifacts');
+const { recordTaskExecution } = require('./task-execution-logger');
 
 const WORKER_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_SANDBOXES_ROOT = path.resolve(WORKER_ROOT, '_sandboxes');
@@ -393,6 +394,20 @@ class IsolatedTaskOrchestrator {
           needsAttention: false,
           publicCommentMarkdown: DEFAULT_SCOPE_REJECTION_REPLY,
         });
+        try {
+          recordTaskExecution({
+            workItemId: workItem.id,
+            projectId: workItem.projectId,
+            workspaceName: workspaceBootstrap?.workspaceName || workItem.workspaceName || null,
+            title: workItem.title,
+            taskCategory: 'security-rejected',
+            status: 'rejected',
+            model: sanitizeModelId(workItem?.preferredModel) || this.defaultModel || DEFAULT_TASK_WORKER_MODEL,
+            needsAttention: false,
+            outcome: DEFAULT_SCOPE_REJECTION_REPLY,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (_) {}
         return;
       }
 
@@ -410,6 +425,20 @@ class IsolatedTaskOrchestrator {
           needsAttention: false,
           publicCommentMarkdown: DEFAULT_SCOPE_REJECTION_REPLY,
         });
+        try {
+          recordTaskExecution({
+            workItemId: workItem.id,
+            projectId: workItem.projectId,
+            workspaceName: workspaceBootstrap?.workspaceName || workItem.workspaceName || null,
+            title: workItem.title,
+            taskCategory: 'off-workspace-rejected',
+            status: 'rejected',
+            model: sanitizeModelId(workItem?.preferredModel) || this.defaultModel || DEFAULT_TASK_WORKER_MODEL,
+            needsAttention: false,
+            outcome: DEFAULT_SCOPE_REJECTION_REPLY,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (_) {}
         return;
       }
 
@@ -540,6 +569,20 @@ class IsolatedTaskOrchestrator {
           workItemOutcome: killedMsg,
           needsAttention: true,
         });
+        try {
+          recordTaskExecution({
+            workItemId: workItem.id,
+            projectId: workItem.projectId,
+            workspaceName: workspaceBootstrap?.workspaceName || workItem.workspaceName || null,
+            title: workItem.title,
+            taskCategory: 'general',
+            status: 'failed',
+            model: taskModel,
+            needsAttention: true,
+            outcome: killedMsg,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (_) {}
         return;
       }
 
@@ -556,6 +599,20 @@ class IsolatedTaskOrchestrator {
           needsAttention: true,
           publicCommentMarkdown: timeoutMsg,
         });
+        try {
+          recordTaskExecution({
+            workItemId: workItem.id,
+            projectId: workItem.projectId,
+            workspaceName: workspaceBootstrap?.workspaceName || workItem.workspaceName || null,
+            title: workItem.title,
+            taskCategory: 'general',
+            status: 'failed',
+            model: taskModel,
+            needsAttention: true,
+            outcome: timeoutMsg,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (_) {}
         return;
       }
 
@@ -634,6 +691,22 @@ class IsolatedTaskOrchestrator {
         publicReplyMarkdown: publicReply,
         aiRecommendationMarkdown: aiRecommendation,
       });
+
+      try {
+        recordTaskExecution({
+          workItemId: workItem.id,
+          projectId: workItem.projectId,
+          workspaceName: workspaceBootstrap?.workspaceName || workItem.workspaceName || null,
+          title: workItem.title,
+          taskCategory: outcome.taskCategory || 'general',
+          status: finalStatus,
+          model: taskModel,
+          needsAttention: finalStatus === 'pending' || finalStatus === 'failed',
+          outcome: publicSummary,
+          attachedFiles: uploadedRefs,
+          completedAt: new Date().toISOString(),
+        });
+      } catch (_) {}
     } catch (err) {
       const safeUserError =
         'An unexpected error occurred while processing this background task. An administrator can inspect the execution logs and re-queue the task.';

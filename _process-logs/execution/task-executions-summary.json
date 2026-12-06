@@ -1,0 +1,19 @@
+{
+  "updatedAt": "2026-12-06T21:46:34.067Z",
+  "grandTotals": {
+    "totalProcessed": 3,
+    "resolved": 3,
+    "pendingClarification": 0,
+    "failed": 0,
+    "rejected": 0
+  },
+  "byDate": {
+    "2026-12-06": {
+      "totalProcessed": 3,
+      "resolved": 3,
+      "pendingClarification": 0,
+      "failed": 0,
+      "rejected": 0
+    }
+  }
+}
