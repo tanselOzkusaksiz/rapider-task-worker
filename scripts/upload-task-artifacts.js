@@ -113,37 +113,28 @@ async function ensureWorkspaceTaskOutputsFolder(
     return existingTarget;
   }
 
-  // Locate root folder (no parentFolderId, or '/' / first available folder)
-  const rootFolder =
+  // Locate root folder (no parentFolderId, or '/' / first available folder);
+  // if none exists yet on a brand-new Workspace, call GET /project-folders/get-root-folder to provision it.
+  let rootFolder =
     folderList.find((f) => f && !f.parentFolderId) ||
     folderList.find((f) => f && (f.name === '/' || f.name === 'root')) ||
     folderList[0];
 
   if (!rootFolder || !rootFolder.id) {
     try {
-      const createRootRes = await fetchFn(`${backendUrl}/project-folders`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({
-          name: folderName,
-          isPublic: false,
-        }),
+      const rootRes = await fetchFn(`${backendUrl}/project-folders/get-root-folder`, {
+        headers: authHeaders,
       });
-      if (createRootRes.ok) {
-        const createdRoot = await createRootRes.json().catch(() => null);
-        if (createdRoot && createdRoot.id) return createdRoot;
-      } else {
-        const errText = await createRootRes.text().catch(() => '');
-        throw new Error(`HTTP ${createRootRes.status}: ${errText}`);
+      if (rootRes.ok) {
+        const provisioned = await rootRes.json().catch(() => null);
+        if (provisioned && provisioned.id) {
+          rootFolder = provisioned;
+        }
       }
-    } catch (err) {
-      throw new Error(
-        `Workspace has no root ProjectFolder and creating "${folderName}" failed (${err.message}).`
-      );
-    }
+    } catch (_) {}
+  }
+
+  if (!rootFolder || !rootFolder.id) {
     throw new Error('Workspace has no root ProjectFolder available for uploading artifacts.');
   }
 

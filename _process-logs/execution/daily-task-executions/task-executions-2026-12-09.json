@@ -1,6 +1,6 @@
 {
   "date": "2026-12-09",
-  "updatedAt": "2026-12-09T01:47:18.757Z",
+  "updatedAt": "2026-12-09T02:06:20.908Z",
   "totals": {
     "totalProcessed": 11,
     "resolved": 9,
@@ -10,15 +10,15 @@
   },
   "byModel": {
     "unspecified": {
-      "total": 5,
-      "resolved": 5,
+      "total": 6,
+      "resolved": 6,
       "failed": 0,
       "pending": 0,
       "rejected": 0
     },
     "gemini-4-hydrogen-high": {
-      "total": 4,
-      "resolved": 2,
+      "total": 3,
+      "resolved": 1,
       "failed": 2,
       "pending": 0,
       "rejected": 0
@@ -226,19 +226,30 @@
     {
       "workItemId": "fcfd713d-b9bb-46af-8080-f5903c05c36f",
       "projectId": "a641f5c7-4090-4a39-a66f-262bb2e5948e",
-      "workspaceName": "Charlie-7SFG",
+      "workspaceName": null,
       "title": "ARCOM PCS Award Bullets & Citation Package — SGT James Adams",
-      "taskCategory": "reporting",
+      "taskCategory": "file_preparation",
       "status": "resolved",
-      "model": "gemini-4-hydrogen-high",
+      "model": null,
       "needsAttention": false,
-      "outcome": "Completed the PCS Army Commendation Medal (ARCOM) award package for SGT James Adams (8 November 2020 to 2 March 2025), mapping all 15 accomplishments and service metrics into 4 primary DA Form 638 bullets, thematic alternative variants, a full traceability matrix, and a proposed citation narrative across printable HTML and copy-ready Markdown deliverables.",
-      "attachedFiles": [],
-      "eventId": null,
+      "outcome": "Here is the complete **PCS Army Commendation Medal (ARCOM)** award package for **SGT James Adams** (Cryptologic Linguist, 7th Special Forces Group (Airborne), **8 November 2020 – 2 March 2025**), mapping **15 of 15 submitted accomplishments**, **45+ SIGINT collection missions**, **6 SFODAs supported**, the formation-high **499 AFT**, and all **100% readiness and tournament win metrics**.",
+      "attachedFiles": [
+        {
+          "id": "a520b98a-333e-4b57-bc4c-4f44075f8993",
+          "name": "sgt-james-adams-arcom-pcs-package.html",
+          "mimeType": "text/html"
+        },
+        {
+          "id": "1cd51573-3af1-4386-af06-8bb68fa8f308",
+          "name": "sgt-james-adams-arcom-pcs-package.md",
+          "mimeType": "text/markdown"
+        }
+      ],
+      "eventId": "932afcd2-746c-43dc-8dae-0198124fc56b",
       "commitSha": null,
       "attachmentAnalysis": null,
-      "completedAt": "2026-12-09T01:18:25.509Z",
-      "hourUtc": "01"
+      "completedAt": "2026-12-09T02:06:20.906Z",
+      "hourUtc": "02"
     },
     {
       "workItemId": "3e4a83af-8d3f-4add-9c93-80282033ef69",
