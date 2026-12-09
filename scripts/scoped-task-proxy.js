@@ -184,15 +184,27 @@ class ScopedTaskProxyServer {
     if (this.customHandler) {
       return { backendUrl: 'http://mock.rapider.local', projectToken: 'mock-token' };
     }
-    const cacheKey = lease?.workItemId ? `${projectId}:${lease.workItemId}` : projectId;
+    let effectiveLease = lease;
+    if (!effectiveLease) {
+      const now = Date.now();
+      for (const candidate of this.leases.values()) {
+        if (candidate && candidate.projectId === String(projectId) && candidate.expiresAt > now) {
+          effectiveLease = candidate;
+          break;
+        }
+      }
+    }
+    const cacheKey = effectiveLease?.workItemId
+      ? `${projectId}:${effectiveLease.workItemId}`
+      : projectId;
     const cached = this.projectTokenCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached;
     }
     const { token: baseToken, creds } = await authenticateBase();
     const projectToken = await switchActiveProject(creds, baseToken, projectId, {
-      workItemId: lease?.workItemId || '',
-      scopedProjectToken: lease?.scopedProjectToken || '',
+      workItemId: effectiveLease?.workItemId || '',
+      scopedProjectToken: effectiveLease?.scopedProjectToken || '',
     });
     const entry = {
       backendUrl: creds.backendUrl,

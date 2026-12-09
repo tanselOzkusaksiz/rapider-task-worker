@@ -66,31 +66,46 @@ async function patchWorkItemTask(options = {}) {
     throw new Error('WorkItem ID is required (--id=<workItemId>).');
   }
 
+  const attachPaths = Array.isArray(options.attachFiles)
+    ? options.attachFiles
+    : String(options.attachFiles || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
   const mapping = resolveTargetStatusMappingPure(options.status || 'resolved');
   const replyMarkdown =
     mapping.status === 'rejected' && !options.reply
       ? DEFAULT_SCOPE_REJECTION_REPLY
       : String(options.reply || '').trim();
+  const isAttachOnlyUpdate = !replyMarkdown && attachPaths.length > 0;
 
-  if (!replyMarkdown) {
-    throw new Error('A public reply/comment message is required (--reply="<markdown>").');
+  if (!replyMarkdown && !isAttachOnlyUpdate) {
+    throw new Error('A public reply/comment message is required (--reply="<markdown>"), or pass --attach=<file1,file2> to attach deliverables to an existing WorkItem.');
   }
 
-  const outcomeText = String(options.outcome || replyMarkdown.split('\n')[0]).trim().slice(0, 500);
+  const outcomeSummaryText = replyMarkdown
+    ? String(options.outcome || replyMarkdown.split('\n')[0]).trim().slice(0, 500)
+    : String(options.outcome || '').trim();
+  const deliveredOutcomeText = String(options.outcome || replyMarkdown || '').trim();
   const attachmentAnalysis = options.attachmentAnalysis ? String(options.attachmentAnalysis).trim() : null;
 
   // 1. Outbound Public Reply Confidentiality Check (STRICT - ZERO TOLERANCE)
-  const replyCheck = validatePublicReplyConfidentiality(replyMarkdown);
-  if (!replyCheck.valid) {
-    throw new Error(
-      `PUBLIC CONFIDENTIALITY VIOLATION in --reply: ${replyCheck.violations.join('; ')}. Sanitize reply before posting.`
-    );
+  if (replyMarkdown) {
+    const replyCheck = validatePublicReplyConfidentiality(replyMarkdown);
+    if (!replyCheck.valid) {
+      throw new Error(
+        `PUBLIC CONFIDENTIALITY VIOLATION in --reply: ${replyCheck.violations.join('; ')}. Sanitize reply before posting.`
+      );
+    }
   }
-  const outcomeCheck = validatePublicReplyConfidentiality(outcomeText);
-  if (!outcomeCheck.valid) {
-    throw new Error(
-      `PUBLIC CONFIDENTIALITY VIOLATION in --outcome: ${outcomeCheck.violations.join('; ')}.`
-    );
+  if (deliveredOutcomeText) {
+    const outcomeCheck = validatePublicReplyConfidentiality(deliveredOutcomeText);
+    if (!outcomeCheck.valid) {
+      throw new Error(
+        `PUBLIC CONFIDENTIALITY VIOLATION in --outcome: ${outcomeCheck.violations.join('; ')}.`
+      );
+    }
   }
 
   // 2. Check tasks-queue.json for cached projectId & Mandatory Attachment Inspection Gate
@@ -123,7 +138,7 @@ async function patchWorkItemTask(options = {}) {
   let existingWorkItem = null;
 
   if (projectId) {
-    projectToken = await switchActiveProject(creds, baseToken, projectId);
+    projectToken = await switchActiveProject(creds, baseToken, projectId, { workItemId });
     const getRes = await fetchWithRetry(`${creds.backendUrl}/work-items/${encodeURIComponent(workItemId)}`, {
       headers: { Authorization: projectToken },
     });
@@ -136,7 +151,7 @@ async function patchWorkItemTask(options = {}) {
     });
     const projects = await projRes.json().catch(() => []);
     for (const p of Array.isArray(projects) ? projects : []) {
-      const pTok = await switchActiveProject(creds, baseToken, p.id).catch(() => null);
+      const pTok = await switchActiveProject(creds, baseToken, p.id, { workItemId }).catch(() => null);
       if (!pTok) continue;
       const getRes = await fetchWithRetry(`${creds.backendUrl}/work-items/${encodeURIComponent(workItemId)}`, {
         headers: { Authorization: pTok },
@@ -155,18 +170,12 @@ async function patchWorkItemTask(options = {}) {
   }
 
   // 4. Upload deliverables (if --attach provided) & merge into contextRefs
-  const attachPaths = Array.isArray(options.attachFiles)
-    ? options.attachFiles
-    : String(options.attachFiles || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-
   let uploadedRefs = [];
   if (attachPaths.length > 0) {
     uploadedRefs = await uploadTaskArtifacts({
       projectId,
       workItemId,
+      scopedProjectToken: projectToken,
       filePaths: attachPaths,
     });
   }
@@ -179,76 +188,82 @@ async function patchWorkItemTask(options = {}) {
     }
   }
 
-  // 5. Append chronological WorkItemEvent reply
-  const evFilter = encodeURIComponent(
-    JSON.stringify({ where: { workItemId }, order: ['sequence DESC'], limit: 1 })
-  );
-  const lastEvRes = await fetchWithRetry(`${creds.backendUrl}/work-item-events?filter=${evFilter}`, {
-    headers: { Authorization: projectToken },
-  });
-  const lastEvList = await lastEvRes.json().catch(() => []);
-  const nextSequence =
-    Array.isArray(lastEvList) && lastEvList[0] && typeof lastEvList[0].sequence === 'number'
-      ? lastEvList[0].sequence + 1
-      : 1;
-
-  const eventRes = await fetchWithRetry(`${creds.backendUrl}/work-item-events`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: projectToken,
-    },
-    body: JSON.stringify({
-      workItemId,
-      sequence: nextSequence,
-      eventType: mapping.eventType,
-      actor: 'task-worker',
-      data: {
-        status: mapping.status,
-        messageMarkdown: replyMarkdown,
-        ...(uploadedRefs.length > 0 ? { attachments: uploadedRefs } : {}),
-      },
-    }),
-  });
-
+  // 5. Append chronological WorkItemEvent reply (only when a reply or new attachments exist)
   let createdEventId = null;
-  if (eventRes.ok) {
-    const createdEv = await eventRes.json().catch(() => ({}));
-    createdEventId = createdEv.id || null;
+  if (replyMarkdown || uploadedRefs.length > 0) {
+    const evFilter = encodeURIComponent(
+      JSON.stringify({ where: { workItemId }, order: ['sequence DESC'], limit: 1 })
+    );
+    const lastEvRes = await fetchWithRetry(`${creds.backendUrl}/work-item-events?filter=${evFilter}`, {
+      headers: { Authorization: projectToken },
+    });
+    const lastEvList = await lastEvRes.json().catch(() => []);
+    const nextSequence =
+      Array.isArray(lastEvList) && lastEvList[0] && typeof lastEvList[0].sequence === 'number'
+        ? lastEvList[0].sequence + 1
+        : 1;
+
+    const eventMessage =
+      replyMarkdown ||
+      `Attached ${uploadedRefs.length} deliverable file(s): ${uploadedRefs.map((r) => r.name).join(', ')}.`;
+
+    const eventRes = await fetchWithRetry(`${creds.backendUrl}/work-item-events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: projectToken,
+      },
+      body: JSON.stringify({
+        workItemId,
+        sequence: nextSequence,
+        eventType: isAttachOnlyUpdate ? 'deliverables_attached' : mapping.eventType,
+        actor: 'task-worker',
+        data: {
+          status: isAttachOnlyUpdate ? existingWorkItem.status || mapping.status : mapping.status,
+          ...(replyMarkdown ? { bodyMarkdown: replyMarkdown, messageMarkdown: replyMarkdown } : { summary: eventMessage }),
+          ...(uploadedRefs.length > 0 ? { attachments: uploadedRefs, attachedFiles: uploadedRefs } : {}),
+          actorName: 'Rapider AI Task Worker',
+        },
+      }),
+    });
+
+    if (eventRes.ok) {
+      const createdEv = await eventRes.json().catch(() => ({}));
+      createdEventId = createdEv.id || null;
+    }
   }
 
   // 6. Patch WorkItem status, needsAttention, outcome, recommendation & contextRefs
+  //    Keep `WorkItem.bodyMarkdown` strictly for the original Task Request (never append worker output onto it).
   const nextRevision = (typeof existingWorkItem.revision === 'number' ? existingWorkItem.revision : 1) + 1;
+  const cleanRequestBody = String(existingWorkItem.bodyMarkdown || '').replace(
+    /\n\n---\n## Task Worker Update[\s\S]*$/,
+    ''
+  );
+  const bodyHadLegacyWorkerBlock = cleanRequestBody !== String(existingWorkItem.bodyMarkdown || '');
+
+  const effectiveStatus = isAttachOnlyUpdate
+    ? existingWorkItem.status || mapping.status
+    : mapping.status;
+  const effectiveNeedsAttention = isAttachOnlyUpdate
+    ? Boolean(existingWorkItem.needsAttention)
+    : mapping.needsAttention;
   const recommendationText =
     mapping.status === 'pending'
       ? replyMarkdown
       : mapping.status === 'failed'
-        ? `Unable to complete automatically: ${outcomeText}`
+        ? `Unable to complete automatically: ${outcomeSummaryText}`
         : mapping.status === 'rejected'
-          ? outcomeText
-          : outcomeText;
-
-  // Append clean resolution block to bodyMarkdown so Inbox reader shows both original spec & latest reply/files
-  const attachmentLinksMd =
-    uploadedRefs.length > 0
-      ? '\n\n**Attached Deliverables:**\n' +
-        uploadedRefs.map((r) => `- \`${r.name}\` (\`${r.mimeType}\`)`).join('\n')
-      : '';
-  const baseBody = String(existingWorkItem.bodyMarkdown || '').replace(
-    /\n\n---\n## Task Worker Update[\s\S]*$/,
-    ''
-  );
-  const updatedBodyMarkdown = `${baseBody}\n\n---\n## Task Worker Update (${mapping.status.toUpperCase()})\n${replyMarkdown}${attachmentLinksMd}`;
+          ? outcomeSummaryText
+          : String(options.recommendation || '').trim();
 
   const patchPayload = {
-    status: mapping.status,
-    needsAttention: mapping.needsAttention,
+    status: effectiveStatus,
+    needsAttention: effectiveNeedsAttention,
     revision: nextRevision,
-    outcome: outcomeText,
-    recommendation: {
-      text: recommendationText,
-    },
-    bodyMarkdown: updatedBodyMarkdown,
+    ...(deliveredOutcomeText ? { outcome: deliveredOutcomeText } : {}),
+    ...(recommendationText ? { recommendation: { text: recommendationText } } : {}),
+    ...(bodyHadLegacyWorkerBlock ? { bodyMarkdown: cleanRequestBody } : {}),
     ...(mergedContextRefs.length > 0 ? { contextRefs: mergedContextRefs } : {}),
   };
 
@@ -293,11 +308,11 @@ async function patchWorkItemTask(options = {}) {
     projectId,
     workspaceName: queueEntry?.workspaceName || null,
     title: existingWorkItem.title || queueEntry?.title || 'Workspace Task',
-    taskCategory: options.category || (mapping.status === 'rejected' ? 'guardrail_rejected' : 'workspace_task'),
-    status: mapping.status,
+    taskCategory: options.category || (effectiveStatus === 'rejected' ? 'guardrail_rejected' : 'workspace_task'),
+    status: effectiveStatus,
     model: options.model || queueEntry?.preferredModel || process.env.TASK_WORKER_MODEL || null,
-    needsAttention: mapping.needsAttention,
-    outcome: outcomeText,
+    needsAttention: effectiveNeedsAttention,
+    outcome: outcomeSummaryText || String(existingWorkItem.outcome || '').slice(0, 500),
     attachedFiles: uploadedRefs.map((r) => ({ id: r.id, name: r.name, mimeType: r.mimeType })),
     eventId: createdEventId,
     attachmentAnalysis,
@@ -306,22 +321,22 @@ async function patchWorkItemTask(options = {}) {
   if (queueData && Array.isArray(queueData.tasks)) {
     const idx = queueData.tasks.findIndex((t) => t.id === workItemId);
     if (idx >= 0) {
-      queueData.tasks[idx].status = mapping.status;
-      queueData.tasks[idx].needsAttention = mapping.needsAttention;
+      queueData.tasks[idx].status = effectiveStatus;
+      queueData.tasks[idx].needsAttention = effectiveNeedsAttention;
       queueData.tasks[idx].completedAt = new Date().toISOString();
       fs.writeFileSync(TASKS_QUEUE_FILE, JSON.stringify(queueData, null, 2), 'utf8');
     }
   }
 
   console.log(
-    `[PatchTask] WorkItem ${workItemId} -> status='${mapping.status}', needsAttention=${mapping.needsAttention}, attachments=${uploadedRefs.length}`
+    `[PatchTask] WorkItem ${workItemId} -> status='${effectiveStatus}', needsAttention=${effectiveNeedsAttention}, attachments=${uploadedRefs.length}`
   );
 
   return {
     workItemId,
     projectId,
-    status: mapping.status,
-    needsAttention: mapping.needsAttention,
+    status: effectiveStatus,
+    needsAttention: effectiveNeedsAttention,
     uploadedRefs,
     eventId: createdEventId,
   };

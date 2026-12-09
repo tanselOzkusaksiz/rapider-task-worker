@@ -1889,7 +1889,9 @@ async function prepareWorkspaceRepository({
   let api = customApiClient;
   if (!api && !offline) {
     const { token: baseToken, creds } = await authenticateBase();
-    const projectToken = await switchActiveProject(creds, baseToken, safeId);
+    const projectToken = await switchActiveProject(creds, baseToken, safeId, {
+      workItemId: workItem?.id || '',
+    });
     api = createDefaultApiClient({ backendUrl: creds.backendUrl, projectToken });
   }
 
