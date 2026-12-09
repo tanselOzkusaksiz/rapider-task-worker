@@ -120,6 +120,30 @@ async function ensureWorkspaceTaskOutputsFolder(
     folderList[0];
 
   if (!rootFolder || !rootFolder.id) {
+    try {
+      const createRootRes = await fetchFn(`${backendUrl}/project-folders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          name: folderName,
+          isPublic: false,
+        }),
+      });
+      if (createRootRes.ok) {
+        const createdRoot = await createRootRes.json().catch(() => null);
+        if (createdRoot && createdRoot.id) return createdRoot;
+      } else {
+        const errText = await createRootRes.text().catch(() => '');
+        throw new Error(`HTTP ${createRootRes.status}: ${errText}`);
+      }
+    } catch (err) {
+      throw new Error(
+        `Workspace has no root ProjectFolder and creating "${folderName}" failed (${err.message}).`
+      );
+    }
     throw new Error('Workspace has no root ProjectFolder available for uploading artifacts.');
   }
 
