@@ -147,7 +147,9 @@ async function stageAttachmentsIntoSandbox(workItem, events, attachDestDir, offl
   const stagedFiles = [];
   try {
     const { token: baseToken, creds } = await authenticateBase();
-    const projectToken = await switchActiveProject(creds, baseToken, workItem.projectId);
+    const projectToken = await switchActiveProject(creds, baseToken, workItem.projectId, {
+      workItemId: workItem.id,
+    });
 
     for (const fileId of fileIds) {
       try {

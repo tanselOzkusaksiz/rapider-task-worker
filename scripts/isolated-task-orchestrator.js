@@ -163,11 +163,14 @@ class IsolatedTaskOrchestrator {
     throw lastErr;
   }
 
-  async fetchWorkItemEvents(projectId, workItemId) {
+  async fetchWorkItemEvents(projectId, workItemId, scopedProjectToken = '') {
     if (this.customApiHandler || this.offline) return [];
     try {
       const { token: baseToken, creds } = await authenticateBase();
-      const projectToken = await switchActiveProject(creds, baseToken, projectId);
+      const projectToken = await switchActiveProject(creds, baseToken, projectId, {
+        workItemId,
+        scopedProjectToken,
+      });
       const filter = JSON.stringify({
         where: { workItemId },
         order: ['sequence ASC', 'createdDate ASC'],
@@ -193,12 +196,16 @@ class IsolatedTaskOrchestrator {
       outcomeSummary = '',
       publicReplyMarkdown = '',
       aiRecommendationMarkdown = '',
+      scopedProjectToken = '',
     } = {}
   ) {
     if (this.customApiHandler || this.offline) return;
     try {
       const { token: baseToken, creds } = await authenticateBase();
-      const projectToken = await switchActiveProject(creds, baseToken, projectId);
+      const projectToken = await switchActiveProject(creds, baseToken, projectId, {
+        workItemId,
+        scopedProjectToken,
+      });
       const getRes = await fetchWithRetry(
         `${creds.backendUrl}/work-items/${encodeURIComponent(workItemId)}`,
         { headers: { Authorization: projectToken } }
@@ -457,7 +464,12 @@ class IsolatedTaskOrchestrator {
         logTail: `[${new Date().toISOString()}] Staging isolated multi-repo sandbox for Workspace ${workspaceBootstrap.workspaceName || workItem.projectId} (model=${taskModel})...\n`,
       });
 
-      const events = await this.fetchWorkItemEvents(workItem.projectId, workItem.id);
+      const scopedProjectToken = String(claimedEntry.scopedProjectToken || '').trim();
+      const events = await this.fetchWorkItemEvents(
+        workItem.projectId,
+        workItem.id,
+        scopedProjectToken
+      );
       const manifest = await stageTaskSandbox({
         workItem,
         runId,
@@ -477,6 +489,7 @@ class IsolatedTaskOrchestrator {
         projectId: workItem.projectId,
         workspaceName: manifest.workspaceName,
         allowedTables: manifest.allowedTables,
+        scopedProjectToken,
       });
       leaseNonce = lease.nonce;
 
@@ -620,19 +633,32 @@ class IsolatedTaskOrchestrator {
 
       // 7. Upload generated deliverables to Workspace ProjectFiles ("Task Outputs")
       let uploadedRefs = [];
+      let artifactUploadError = null;
       if (harvested.deliverables.length > 0 && !this.offline && !this.customApiHandler) {
-        try {
-          uploadedRefs = await uploadTaskArtifacts({
-            projectId: workItem.projectId,
-            workItemId: workItem.id,
-            filePaths: harvested.deliverables.map((d) => d.fullPath),
-          });
-        } catch (err) {
-          console.error(`[TaskOrchestrator] Artifact upload error (${workItem.id}): ${err.message}`);
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            uploadedRefs = await uploadTaskArtifacts({
+              projectId: workItem.projectId,
+              workItemId: workItem.id,
+              scopedProjectToken,
+              filePaths: harvested.deliverables.map((d) => d.fullPath),
+            });
+            artifactUploadError = null;
+            break;
+          } catch (err) {
+            artifactUploadError = err.message;
+            console.error(
+              `[TaskOrchestrator] Artifact upload attempt ${attempt}/3 failed (${workItem.id}): ${err.message}`
+            );
+            if (attempt < 3) {
+              await new Promise((r) => setTimeout(r, 1500 * attempt));
+            }
+          }
         }
       } else if (harvested.deliverables.length > 0) {
         uploadedRefs = harvested.deliverables.map((d) => ({
           type: 'projectFile',
+          role: 'deliverable',
           name: d.fileName,
           size: d.sizeBytes,
         }));
@@ -650,7 +676,9 @@ class IsolatedTaskOrchestrator {
         /authentication required|authentication failed or timed out/i.test(execResult.logTail || '');
       const adminErrorReason = isAgyAuthFailure
         ? 'Sandboxed agy CLI exited with OAuth timeout; authenticate agy CLI on host or provide ANTIGRAVITY_LS_ADDRESS.'
-        : outcome.errorReason || undefined;
+        : artifactUploadError
+          ? `Deliverable upload error: ${artifactUploadError}`
+          : outcome.errorReason || undefined;
 
       let publicSummary =
         outcome.outcomeSummary ||
@@ -700,6 +728,7 @@ class IsolatedTaskOrchestrator {
         outcomeSummary: publicSummary,
         publicReplyMarkdown: publicReply,
         aiRecommendationMarkdown: aiRecommendation,
+        scopedProjectToken,
       });
 
       try {
