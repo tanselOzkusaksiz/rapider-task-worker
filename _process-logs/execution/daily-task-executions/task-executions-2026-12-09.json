@@ -1,0 +1,244 @@
+{
+  "date": "2026-12-09",
+  "updatedAt": "2026-12-09T01:18:25.510Z",
+  "totals": {
+    "totalProcessed": 9,
+    "resolved": 7,
+    "pendingClarification": 0,
+    "failed": 2,
+    "rejected": 0
+  },
+  "byModel": {
+    "unspecified": {
+      "total": 3,
+      "resolved": 3,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "gemini-4-hydrogen-high": {
+      "total": 4,
+      "resolved": 2,
+      "failed": 2,
+      "pending": 0,
+      "rejected": 0
+    },
+    "gemini-4-argon-high": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "claude-opus-5-5-medium": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    }
+  },
+  "executions": [
+    {
+      "workItemId": "269ef762-9f70-4e1d-a926-efeaa63ae394",
+      "projectId": "ba7b7573-3d92-4fc7-a903-1edb0c2da4aa",
+      "workspaceName": null,
+      "title": "Generate an executive account report for Acme Cloud Logistics coverin...",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "### Executive Account Report: Acme Cloud Logistics (2026-12-16 – 2026-12-25)",
+      "attachedFiles": [
+        {
+          "id": "40a291fb-cd74-44fe-b654-d846db40ca50",
+          "name": "acme-cloud-logistics-executive-report-2026-12-16-to-2026-12-25 (1).pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "e1f0dc8c-a486-4114-bf09-92f10f8faf89",
+          "name": "acme-cloud-logistics-executive-report-2026-12-16-to-2026-12-25 (1).md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "5b982a82-1a95-4b55-90ce-56c6a75402c1",
+          "name": "acme-cloud-logistics-executive-data-2026-12-16-to-2026-12-25 (1).csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "99923dff-65fe-46df-8200-7e2e552558c9",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T00:39:31.009Z",
+      "hourUtc": "00"
+    },
+    {
+      "workItemId": "e4cfe551-e1ff-4b37-9d72-ed545cd26cf5",
+      "projectId": "786fe84a-4f40-4c3d-903a-924f4e32d807",
+      "workspaceName": null,
+      "title": "Northstar BioLabs AE 360 Report",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "### Account Executive 360 Report: Northstar BioLabs",
+      "attachedFiles": [
+        {
+          "id": "2c94468f-41b3-44cc-99c3-daac2aff1eab",
+          "name": "northstar-biolabs-ae-360-report (1).pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "6de1bfa2-22ff-4845-ab66-7b57adffcd4b",
+          "name": "northstar-biolabs-ae-360-report (1).md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "4bbb59f3-cc49-478f-8cf3-f2e15b941e6d",
+          "name": "northstar-biolabs-ae-360-data (1).csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "6d588981-cf4d-4fa7-90cd-77d4229a86b0",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T00:50:25.290Z",
+      "hourUtc": "00"
+    },
+    {
+      "workItemId": "1d2e5bc1-9fe3-4f30-b6f8-cd831ac8cb73",
+      "projectId": "ba7b7573-3d92-4fc7-a903-1edb0c2da4aa",
+      "workspaceName": null,
+      "title": "Generate an executive account report for Acme Cloud Logistics coverin...",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "### Executive Account Report: Acme Cloud Logistics (2026-12-22 – 2026-12-30)",
+      "attachedFiles": [
+        {
+          "id": "5c61a692-fc2f-47ee-b4c5-13fe830f05f3",
+          "name": "acme-cloud-logistics-executive-report-2026-12-22-to-2026-12-30 (1).pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "f6d68427-8cb6-4ce7-a3ce-a0a660f8bac3",
+          "name": "acme-cloud-logistics-executive-report-2026-12-22-to-2026-12-30 (1).md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "776b7af9-c4dd-4068-bc85-53310a631588",
+          "name": "acme-cloud-logistics-executive-data-2026-12-22-to-2026-12-30 (1).csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "0e48430f-df15-496c-82ae-0e4e971b5d25",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T00:58:23.797Z",
+      "hourUtc": "00"
+    },
+    {
+      "workItemId": "fcfd713d-b9bb-46af-8080-f5903c05c36f",
+      "projectId": "a641f5c7-4090-4a39-a66f-262bb2e5948e",
+      "workspaceName": "Charlie-7SFG",
+      "title": "ARCOM PCS Award Bullets & Citation Package — SGT James Adams",
+      "taskCategory": "general",
+      "status": "failed",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": true,
+      "outcome": "Task \"ARCOM PCS Award Bullets & Citation Package — SGT James Adams\" ended with status failed.",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:06:28.806Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "wi-fast-1",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo Workspace",
+      "title": "Summarize Pipeline",
+      "taskCategory": "general",
+      "status": "failed",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": true,
+      "outcome": "Task \"Summarize Pipeline\" ended with status failed.",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:09:32.809Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "wi-fast-1",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo Workspace",
+      "title": "Summarize Pipeline",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": false,
+      "outcome": "Done fast",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:11:19.761Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "wi-inherit-default",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Inherit Live Default",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-argon-high",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:11:21.595Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "wi-task-override",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Task Specific Override",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "claude-opus-5-5-medium",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:11:21.626Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "fcfd713d-b9bb-46af-8080-f5903c05c36f",
+      "projectId": "a641f5c7-4090-4a39-a66f-262bb2e5948e",
+      "workspaceName": "Charlie-7SFG",
+      "title": "ARCOM PCS Award Bullets & Citation Package — SGT James Adams",
+      "taskCategory": "reporting",
+      "status": "resolved",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": false,
+      "outcome": "Completed the PCS Army Commendation Medal (ARCOM) award package for SGT James Adams (8 November 2020 to 2 March 2025), mapping all 15 accomplishments and service metrics into 4 primary DA Form 638 bullets, thematic alternative variants, a full traceability matrix, and a proposed citation narrative across printable HTML and copy-ready Markdown deliverables.",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:18:25.509Z",
+      "hourUtc": "01"
+    }
+  ]
+}

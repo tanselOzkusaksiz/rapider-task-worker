@@ -161,9 +161,17 @@ function buildDarwinSeatbeltProfile({
   lines.push('(deny file-read* file-write* (regex #"/\\.env($|\\.)"))');
   lines.push('(deny file-read* file-write* (regex #"/\\.server\\.env$"))');
 
-  // Re-allow Antigravity CLI state dir (~/.gemini) if present so agy auth works
-  if (fs.existsSync(hostGeminiDir)) {
-    lines.push(`(allow file-read* file-write* (subpath "${sbplEscape(hostGeminiDir)}"))`);
+  // Re-allow Antigravity CLI state/config dirs under $HOME if present so agy auth & token refresh work
+  const agyStateDirs = [
+    hostGeminiDir,
+    resolveCanonicalPath(path.join(hostHome, '.config', 'antigravity')),
+    resolveCanonicalPath(path.join(hostHome, 'Library', 'Application Support', 'Antigravity')),
+    resolveCanonicalPath(path.join(hostHome, 'Library', 'Caches', 'Antigravity')),
+  ];
+  for (const dir of agyStateDirs) {
+    if (dir && fs.existsSync(dir)) {
+      lines.push(`(allow file-read* file-write* (subpath "${sbplEscape(dir)}"))`);
+    }
   }
 
   // Allow lstat metadata traversal ONLY on exact ancestor path components of realSandboxRoot
@@ -234,7 +242,7 @@ function buildLinuxBwrapArgs({ sandboxRoot, workspaceDir, toolsDir, outputDir, h
 /**
  * Builds the stripped environment passed into the sandboxed child process.
  */
-function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraPathDirs = [] }) {
+function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraPathDirs = [], preserveHostHome = false }) {
   const hostGeminiBin = path.join(os.homedir(), '.gemini', 'bin');
   const pathParts = [
     ...extraPathDirs.filter(Boolean),
@@ -251,7 +259,7 @@ function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraP
 
   const env = {
     PATH: safePath,
-    HOME: homeDir,
+    HOME: preserveHostHome ? os.homedir() : homeDir,
     TMPDIR: tmpDir,
     LANG: 'en_US.UTF-8',
     NO_COLOR: '1',
@@ -260,6 +268,13 @@ function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraP
     RAPIDER_TASK_PROXY_URL: String(proxyUrl || ''),
     RAPIDER_TASK_NONCE: String(taskNonce || ''),
   };
+
+  // Preserve non-secret Antigravity CLI routing/account/config vars if present in parent session
+  for (const key of ['ANTIGRAVITY_LS_ADDRESS', 'AGY_ACCOUNT', 'AGY_MODEL', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME']) {
+    if (process.env[key] && String(process.env[key]).trim()) {
+      env[key] = String(process.env[key]).trim();
+    }
+  }
 
   // Preserve Antigravity CLI binary lookup if custom AGY_BIN_DIR is set, without leaking secrets
   if (process.env.AGY_BIN_DIR) {
@@ -349,6 +364,8 @@ function runInOsSandbox({
       : [
           '--model',
           effectiveModel,
+          '--mode',
+          'auto',
           '--output-format',
           'stream-json',
           '--dangerously-skip-permissions',
@@ -419,6 +436,7 @@ function runInOsSandbox({
       tmpDir,
       proxyUrl,
       taskNonce,
+      preserveHostHome: jailMechanism === 'darwin-sandbox-exec',
       extraPathDirs: path.isAbsolute(resolvedAgyBin) ? [path.dirname(resolvedAgyBin)] : [],
     });
 

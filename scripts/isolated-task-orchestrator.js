@@ -93,6 +93,7 @@ class IsolatedTaskOrchestrator {
           ? process.env.PUSH_TASK_BRANCHES === 'true'
           : !this.offline && !options.customAdminApiHandler;
     this.customCommandSpec = options.customCommandSpec || null;
+    this.promptText = options.promptText || null;
 
     this.maxConcurrent =
       Number(options.initialMaxConcurrent || process.env.MAX_CONCURRENT) || 5;
@@ -495,6 +496,7 @@ class IsolatedTaskOrchestrator {
         proxyUrl: lease.proxyUrl,
         taskNonce: lease.nonce,
         model: taskModel,
+        ...(this.promptText ? { promptText: this.promptText } : {}),
         commandSpec: this.customCommandSpec,
         sandboxesRoot: this.sandboxesRoot,
         workspacesRoot: this.workspacesRoot,
@@ -642,6 +644,13 @@ class IsolatedTaskOrchestrator {
       const finalStatus = ['resolved', 'pending', 'rejected', 'failed'].includes(rawStatus)
         ? rawStatus
         : 'failed';
+      const isAgyAuthFailure =
+        finalStatus === 'failed' &&
+        !outcome.outcomeSummary &&
+        /authentication required|authentication failed or timed out/i.test(execResult.logTail || '');
+      const adminErrorReason = isAgyAuthFailure
+        ? 'Sandboxed agy CLI exited with OAuth timeout; authenticate agy CLI on host or provide ANTIGRAVITY_LS_ADDRESS.'
+        : outcome.errorReason || undefined;
 
       let publicSummary =
         outcome.outcomeSummary ||
@@ -675,6 +684,7 @@ class IsolatedTaskOrchestrator {
         resolvedModel: taskModel,
         exitCode: execResult.exitCode,
         conversationId: execResult.conversationId || undefined,
+        ...(adminErrorReason ? { errorReason: adminErrorReason } : {}),
         pushedBranches: harvested.pushedBranches,
         attachedFiles: uploadedRefs,
         logTail: execResult.logTail,
@@ -846,10 +856,15 @@ if (require.main === module) {
   const initialMax = getArg(args, 'max-concurrent');
   const limitArg = getArg(args, 'limit');
   const modelArg = getArg(args, 'model');
+  const promptFileArg = getArg(args, 'prompt-file');
+  const promptText = promptFileArg
+    ? fs.readFileSync(path.resolve(promptFileArg), 'utf8')
+    : null;
   const orchestrator = new IsolatedTaskOrchestrator({
     once: hasFlag(args, 'once'),
     offline: hasFlag(args, 'offline'),
     projectFilter: getArg(args, 'project'),
+    ...(promptText ? { promptText } : {}),
     ...(initialMax ? { initialMaxConcurrent: Number(initialMax) } : {}),
     ...(limitArg ? { maxClaimLimit: Number(limitArg) } : {}),
     ...(modelArg ? { initialModel: modelArg, syncStartupModel: true } : {}),

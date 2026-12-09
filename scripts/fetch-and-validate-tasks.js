@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const {
+  parseEnvFile,
   loadCredentials,
   loadSpacesCredentialsFromEnv,
   fetchWithRetry,
@@ -45,6 +46,38 @@ const DEFAULT_ELIGIBLE_STATUSES = (
   .map((s) => s.trim())
   .filter(Boolean);
 const STALE_RUNNING_LEASE_MS = parseInt(process.env.STALE_RUNNING_LEASE_MS || '900000', 10) || 900000;
+const LOCAL_ENV = parseEnvFile(path.resolve(WORKER_ROOT, '.env'));
+const DEFAULT_INCLUDE_ALL_WORKSPACES =
+  String(
+    process.env.TASK_WORKER_INCLUDE_ALL_WORKSPACES ||
+      LOCAL_ENV.TASK_WORKER_INCLUDE_ALL_WORKSPACES ||
+      ''
+  ).toLowerCase() === 'true';
+const DEFAULT_WORKSPACE_CREATED_AFTER = String(
+  process.env.TASK_WORKER_WORKSPACE_CREATED_AFTER ||
+    LOCAL_ENV.TASK_WORKER_WORKSPACE_CREATED_AFTER ||
+    ''
+).trim();
+
+/**
+ * Filters a list of Workspace/Project objects to those strictly created after `createdAfterIso`.
+ *
+ * @param {Array<object>} projects
+ * @param {string} createdAfterIso
+ * @returns {Array<object>}
+ */
+function filterWorkspacesCreatedAfterPure(projects, createdAfterIso) {
+  if (!Array.isArray(projects)) return [];
+  const raw = String(createdAfterIso || '').trim();
+  if (!raw) return projects;
+  const cutoffMs = Date.parse(raw);
+  if (Number.isNaN(cutoffMs)) return projects;
+  return projects.filter((proj) => {
+    if (!proj || !proj.createdDate) return false;
+    const createdMs = Date.parse(proj.createdDate);
+    return !Number.isNaN(createdMs) && createdMs > cutoffMs;
+  });
+}
 
 /**
  * Pure deterministic filter + FIFO oldest-first sorter (`occurredAt` -> `createdDate` ASC),
@@ -553,6 +586,14 @@ async function fetchAndValidateTasks(options = {}) {
   const recoverStale = Boolean(options.recoverStale);
   const projectFilter = options.projectFilter || null;
   const showAll = Boolean(options.showAll);
+  const createdAfter =
+    options.createdAfter !== undefined && options.createdAfter !== null
+      ? String(options.createdAfter || '').trim()
+      : DEFAULT_WORKSPACE_CREATED_AFTER;
+  const includeAllWorkspaces =
+    options.includeAllWorkspaces !== undefined
+      ? Boolean(options.includeAllWorkspaces)
+      : DEFAULT_INCLUDE_ALL_WORKSPACES || Boolean(createdAfter);
 
   console.log('===============================================================');
   console.log('   RAPIDER ISOLATED TASK WORKER — FIFO BATCH-OF-5 INGESTION    ');
@@ -560,14 +601,29 @@ async function fetchAndValidateTasks(options = {}) {
   console.log(
     `Filter: kind="task", status in [${eligibleStatuses.join(', ')}]${recoverStale ? ' (+ stale running)' : ''}, order=oldest-first, limit=${limit}`
   );
+  if (includeAllWorkspaces || createdAfter) {
+    console.log(
+      `Workspace scope: ${includeAllWorkspaces ? 'ALL Workspaces (/admin/projects)' : 'member Workspaces (/projects)'}${createdAfter ? `, createdDate > ${createdAfter}` : ''}`
+    );
+  }
 
   const { token: baseToken, creds } = await authenticateBase();
 
-  const projRes = await fetchWithRetry(`${creds.backendUrl}/projects`, {
-    headers: { Authorization: baseToken },
-  });
+  let projRes = await fetchWithRetry(
+    `${creds.backendUrl}${includeAllWorkspaces ? '/admin/projects' : '/projects'}`,
+    { headers: { Authorization: baseToken } }
+  );
+  if (!projRes.ok && includeAllWorkspaces) {
+    projRes = await fetchWithRetry(`${creds.backendUrl}/projects`, {
+      headers: { Authorization: baseToken },
+    });
+  }
   const rawProjects = await projRes.json().catch(() => []);
   let projects = Array.isArray(rawProjects) ? rawProjects : [];
+
+  if (createdAfter) {
+    projects = filterWorkspacesCreatedAfterPure(projects, createdAfter);
+  }
 
   if (projectFilter) {
     projects = projects.filter(
@@ -577,11 +633,12 @@ async function fetchAndValidateTasks(options = {}) {
     );
   }
 
-  console.log(`[Workspaces] Scanning ${projects.length} accessible Workspace(s)...`);
+  console.log(`[Workspaces] Scanning ${projects.length} matching Workspace(s)...`);
 
   const projectTokens = new Map();
   const projectNames = new Map();
   const candidateItems = [];
+  const blockedWorkspaces = [];
 
   const queryStatuses = showAll
     ? undefined
@@ -593,15 +650,17 @@ async function fetchAndValidateTasks(options = {}) {
     if (!proj || !proj.id) continue;
     projectNames.set(proj.id, proj.name || proj.id);
 
-    let pToken;
+    let pToken = null;
+    let switchError = null;
     try {
       pToken = await switchActiveProject(creds, baseToken, proj.id);
       projectTokens.set(proj.id, pToken);
-    } catch (_) {
-      continue;
+    } catch (err) {
+      switchError = err && err.message ? err.message : 'switchActiveProject failed';
     }
 
     const where = {
+      projectId: proj.id,
       kind: 'task',
       isDeleted: { neq: true },
       ...(queryStatuses ? { status: { inq: queryStatuses } } : {}),
@@ -614,12 +673,25 @@ async function fetchAndValidateTasks(options = {}) {
 
     const wiRes = await fetchWithRetry(
       `${creds.backendUrl}/work-items?filter=${encodeURIComponent(JSON.stringify(filterObj))}`,
-      { headers: { Authorization: pToken } }
+      { headers: { Authorization: pToken || baseToken } }
     );
     if (!wiRes.ok) continue;
 
     const items = await wiRes.json().catch(() => []);
-    if (Array.isArray(items)) {
+    if (Array.isArray(items) && items.length > 0) {
+      if (!pToken) {
+        blockedWorkspaces.push({
+          id: proj.id,
+          name: proj.name || proj.id,
+          createdDate: proj.createdDate || null,
+          taskCount: items.length,
+          reason: switchError,
+        });
+        console.warn(
+          `[Workspaces] ⚠️ Workspace "${proj.name || proj.id}" (${proj.id}, created ${proj.createdDate || 'unknown'}) has ${items.length} task(s), but worker cannot switch into it: ${switchError}`
+        );
+        if (!showAll) continue;
+      }
       for (const item of items) {
         candidateItems.push({
           ...item,
@@ -748,6 +820,7 @@ async function fetchAndValidateTasks(options = {}) {
     batchSize: enrichedTasks.length,
     totalEligibleAcrossWorkspaces: totalEligible,
     remainingAfterThisBatch,
+    blockedWorkspaces,
     tasks: enrichedTasks,
   };
 
@@ -800,6 +873,8 @@ if (require.main === module) {
       recoverStale: hasFlag('recover-stale'),
       projectFilter: projectHint,
       showAll: hasFlag('all'),
+      includeAllWorkspaces: hasFlag('admin') || hasFlag('all-workspaces') ? true : undefined,
+      createdAfter: getArg('created-after'),
     }).catch((err) => {
       console.error(`[FetchTasks] Fatal error: ${err.message}`);
       process.exit(1);
@@ -808,6 +883,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  filterWorkspacesCreatedAfterPure,
   selectOldestOpenTaskWorkItemsPure,
   extractExactUserRequest,
   extractWorkItemImageUrls,

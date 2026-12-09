@@ -1,0 +1,193 @@
+{
+  "date": "2026-12-08",
+  "updatedAt": "2026-12-08T23:57:02.944Z",
+  "totals": {
+    "totalProcessed": 6,
+    "resolved": 6,
+    "pendingClarification": 0,
+    "failed": 0,
+    "rejected": 0
+  },
+  "byModel": {
+    "unspecified": {
+      "total": 3,
+      "resolved": 3,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "gemini-4-hydrogen-high": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "gemini-4-argon-high": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    },
+    "claude-opus-5-5-medium": {
+      "total": 1,
+      "resolved": 1,
+      "failed": 0,
+      "pending": 0,
+      "rejected": 0
+    }
+  },
+  "executions": [
+    {
+      "workItemId": "269ef762-9f70-4e1d-a926-efeaa63ae394",
+      "projectId": "ba7b7573-3d92-4fc7-a903-1edb0c2da4aa",
+      "workspaceName": "Application Development QA",
+      "title": "Generate an executive account report for Acme Cloud Logistics coverin...",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "Completed Executive Account Report for Acme Cloud Logistics (2026-12-16 to 2026-12-25) with PDF, Markdown, and CSV deliverables.",
+      "attachedFiles": [
+        {
+          "id": "2efa70b3-c713-4205-ace7-c0bdae86d915",
+          "name": "acme-cloud-logistics-executive-report-2026-12-16-to-2026-12-25.pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "6326e99a-25ba-41ac-8030-30f7a7dc9b9c",
+          "name": "acme-cloud-logistics-executive-report-2026-12-16-to-2026-12-25.md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "52e73a5b-2dfe-41ad-b59b-8e62dde5f797",
+          "name": "acme-cloud-logistics-executive-data-2026-12-16-to-2026-12-25.csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "1f41a23f-5dd7-489a-bb9b-a7d0eede59b8",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:24:22.141Z",
+      "hourUtc": "23"
+    },
+    {
+      "workItemId": "e4cfe551-e1ff-4b37-9d72-ed545cd26cf5",
+      "projectId": "786fe84a-4f40-4c3d-903a-924f4e32d807",
+      "workspaceName": "New User Experience 1",
+      "title": "Northstar BioLabs AE 360 Report",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "Completed Account Executive 360 Report for Northstar BioLabs (1 contact, 0 open opportunities, zsh forecast) with PDF, Markdown, and CSV deliverables.",
+      "attachedFiles": [
+        {
+          "id": "be101267-14c9-4af5-b260-10c05768c32c",
+          "name": "northstar-biolabs-ae-360-report.pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "6bfbfd07-97ac-4bc2-b38d-ceaece772e17",
+          "name": "northstar-biolabs-ae-360-report.md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "961122ca-8b8f-4717-917a-b1ed8d1689b4",
+          "name": "northstar-biolabs-ae-360-data.csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "a7702f4f-3812-4b9a-906e-42a3f355a9aa",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:28:27.695Z",
+      "hourUtc": "23"
+    },
+    {
+      "workItemId": "1d2e5bc1-9fe3-4f30-b6f8-cd831ac8cb73",
+      "projectId": "ba7b7573-3d92-4fc7-a903-1edb0c2da4aa",
+      "workspaceName": "Application Development QA",
+      "title": "Generate an executive account report for Acme Cloud Logistics coverin...",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "Completed Executive Account Report for Acme Cloud Logistics (2026-12-22 to 2026-12-30) with PDF, Markdown, and CSV deliverables.",
+      "attachedFiles": [
+        {
+          "id": "9cdd9835-1a44-47fd-91cc-55329b6246a3",
+          "name": "acme-cloud-logistics-executive-report-2026-12-22-to-2026-12-30.pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "1158edce-a578-474f-81eb-5564de3a52ac",
+          "name": "acme-cloud-logistics-executive-report-2026-12-22-to-2026-12-30.md",
+          "mimeType": "text/markdown"
+        },
+        {
+          "id": "4ebbeace-e826-4d46-8101-060bce25e490",
+          "name": "acme-cloud-logistics-executive-data-2026-12-22-to-2026-12-30.csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "1785b04f-51ce-4fb4-9545-76acaf6e86a4",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:31:35.895Z",
+      "hourUtc": "23"
+    },
+    {
+      "workItemId": "wi-fast-1",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo Workspace",
+      "title": "Summarize Pipeline",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-hydrogen-high",
+      "needsAttention": false,
+      "outcome": "Done fast",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:57:01.127Z",
+      "hourUtc": "23"
+    },
+    {
+      "workItemId": "wi-inherit-default",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Inherit Live Default",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "gemini-4-argon-high",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:57:02.914Z",
+      "hourUtc": "23"
+    },
+    {
+      "workItemId": "wi-task-override",
+      "projectId": "proj-demo",
+      "workspaceName": "Demo",
+      "title": "Task Specific Override",
+      "taskCategory": "general",
+      "status": "resolved",
+      "model": "claude-opus-5-5-medium",
+      "needsAttention": false,
+      "outcome": "Done",
+      "attachedFiles": [],
+      "eventId": null,
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-08T23:57:02.944Z",
+      "hourUtc": "23"
+    }
+  ]
+}

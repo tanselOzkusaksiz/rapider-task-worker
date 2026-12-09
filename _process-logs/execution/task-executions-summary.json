@@ -1,10 +1,10 @@
 {
-  "updatedAt": "2026-12-06T21:46:34.067Z",
+  "updatedAt": "2026-12-09T01:18:25.515Z",
   "grandTotals": {
-    "totalProcessed": 3,
-    "resolved": 3,
+    "totalProcessed": 18,
+    "resolved": 16,
     "pendingClarification": 0,
-    "failed": 0,
+    "failed": 2,
     "rejected": 0
   },
   "byDate": {
@@ -13,6 +13,20 @@
       "resolved": 3,
       "pendingClarification": 0,
       "failed": 0,
+      "rejected": 0
+    },
+    "2026-12-08": {
+      "totalProcessed": 6,
+      "resolved": 6,
+      "pendingClarification": 0,
+      "failed": 0,
+      "rejected": 0
+    },
+    "2026-12-09": {
+      "totalProcessed": 9,
+      "resolved": 7,
+      "pendingClarification": 0,
+      "failed": 2,
       "rejected": 0
     }
   }

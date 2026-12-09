@@ -12,6 +12,7 @@
  * Usage examples:
  *   node scripts/workspace-tools-cli.js list-models --project=<projectId>
  *   node scripts/workspace-tools-cli.js query-data --project=<projectId> --table=opportunities --all --out=_artifacts/<id>/opps.json
+ *   node scripts/workspace-tools-cli.js query-batch --project=<projectId> --tables=CrmAccount,CrmContact,CrmOpportunity --out-dir=_artifacts/<id>/raw
  *   node scripts/workspace-tools-cli.js verify-handlebars --template=_artifacts/<id>/summary.hbs --data=_artifacts/<id>/sample.json --out=_artifacts/<id>/preview.html
  *   node scripts/workspace-tools-cli.js save-message-template --project=<projectId> --key=monthly-income-summary --subject="Monthly Income Summary" --type=EMAIL --env=DEV --file=_artifacts/<id>/summary.hbs
  *   node scripts/workspace-tools-cli.js export-csv --in=_artifacts/<id>/rows.json --out=_artifacts/<id>/report.csv
@@ -289,13 +290,22 @@ async function queryWorkspaceTable({
   order = ['createdDate ASC'],
   limit = 200,
   fetchAll = true,
+  authContext = null,
 }) {
   if (!projectId || !tableName) {
     throw new Error('queryWorkspaceTable requires both projectId and tableName.');
   }
 
-  const { token: baseToken, creds } = await authenticateBase();
-  const projectToken = await switchActiveProject(creds, baseToken, projectId);
+  let creds;
+  let projectToken;
+  if (authContext && authContext.creds && authContext.projectToken) {
+    creds = authContext.creds;
+    projectToken = authContext.projectToken;
+  } else {
+    const base = await authenticateBase();
+    creds = base.creds;
+    projectToken = await switchActiveProject(creds, base.token, projectId);
+  }
 
   const pageSize = Math.min(Math.max(Number(limit) || 200, 1), 500);
   let skip = 0;
@@ -449,6 +459,40 @@ if (require.main === module) {
       return;
     }
 
+    if (subcmd === 'query-batch') {
+      const projectId = getArg('project');
+      const tablesRaw = getArg('tables');
+      const outDirRaw = getArg('out-dir');
+      const fresh = hasFlag('fresh');
+      if (!projectId || !tablesRaw || !outDirRaw) {
+        throw new Error('Required: --project=<projectId> --tables=T1,T2,... --out-dir=<dir> [--fresh]');
+      }
+      const tables = tablesRaw.split(',').map((t) => t.trim()).filter(Boolean);
+      let targetDir = path.resolve(outDirRaw);
+      if (fresh && fs.existsSync(targetDir) && fs.readdirSync(targetDir).length > 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        targetDir = path.join(targetDir, `run-${stamp}`);
+      }
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      const { token: baseToken, creds } = await authenticateBase();
+      const projectToken = await switchActiveProject(creds, baseToken, projectId);
+      const authContext = { creds, projectToken };
+
+      for (const tableName of tables) {
+        const rows = await queryWorkspaceTable({
+          projectId,
+          tableName,
+          fetchAll: true,
+          authContext,
+        });
+        const outPath = path.join(targetDir, `${tableName}.json`);
+        fs.writeFileSync(outPath, JSON.stringify(rows, null, 2), 'utf8');
+        console.log(`[WorkspaceTools] Wrote ${rows.length} record(s) from "${tableName}" to ${outPath}`);
+      }
+      return;
+    }
+
     if (subcmd === 'verify-handlebars') {
       const tplFile = getArg('template');
       const dataFile = getArg('data');
@@ -523,7 +567,7 @@ if (require.main === module) {
     }
 
     console.error(
-      'Commands: list-models | query-data | verify-handlebars | save-message-template | export-csv | render-pdf'
+      'Commands: list-models | query-data | query-batch | verify-handlebars | save-message-template | export-csv | render-pdf'
     );
     process.exit(1);
   })().catch((err) => {
