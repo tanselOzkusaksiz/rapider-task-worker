@@ -1,17 +1,17 @@
 {
   "date": "2026-12-09",
-  "updatedAt": "2026-12-09T01:18:25.510Z",
+  "updatedAt": "2026-12-09T01:47:46.638Z",
   "totals": {
-    "totalProcessed": 9,
-    "resolved": 7,
+    "totalProcessed": 11,
+    "resolved": 9,
     "pendingClarification": 0,
     "failed": 2,
     "rejected": 0
   },
   "byModel": {
     "unspecified": {
-      "total": 3,
-      "resolved": 3,
+      "total": 5,
+      "resolved": 5,
       "failed": 0,
       "pending": 0,
       "rejected": 0
@@ -238,6 +238,67 @@
       "commitSha": null,
       "attachmentAnalysis": null,
       "completedAt": "2026-12-09T01:18:25.509Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "3e4a83af-8d3f-4add-9c93-80282033ef69",
+      "projectId": "2eae90a8-16a4-4ed1-9f79-e9aecae21f54",
+      "workspaceName": "RPDR-830 E2E 1796721062-defb30",
+      "title": "Yenileme Riskleri Raporu (PDF ve CSV) — Tüm Hesaplar",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "### Yenileme Riskleri Raporu Hazır (PDF ve CSV)",
+      "attachedFiles": [
+        {
+          "id": "d0bf0578-2b6c-4cce-9343-6d4cfc97a9d7",
+          "name": "yenileme-riskleri-raporu.pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "30b1c598-6646-4d18-b65d-30f1bc275893",
+          "name": "yenileme-riskleri-raporu.csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "5a153f87-6959-4063-990e-283745db4cb3",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:46:37.285Z",
+      "hourUtc": "01"
+    },
+    {
+      "workItemId": "8e7ee933-f993-4651-b947-e7780cb7134b",
+      "projectId": "2eae90a8-16a4-4ed1-9f79-e9aecae21f54",
+      "workspaceName": "RPDR-830 E2E 1796721062-defb30",
+      "title": "Yenileme Risk Raporu (PDF ve CSV) — Tümü",
+      "taskCategory": "data_report",
+      "status": "resolved",
+      "model": null,
+      "needsAttention": false,
+      "outcome": "### Yenileme Risk Raporu Hazır (PDF, HTML ve CSV)",
+      "attachedFiles": [
+        {
+          "id": "569eae8d-e7d1-40f6-bcc4-463e87124de5",
+          "name": "yenileme-risk-raporu.pdf",
+          "mimeType": "application/pdf"
+        },
+        {
+          "id": "915328e6-6f21-45d7-849c-faec2cea1e7e",
+          "name": "yenileme-risk-raporu.html",
+          "mimeType": "text/html"
+        },
+        {
+          "id": "1b8b51bb-7d49-41a9-9b1e-db08e8de83f6",
+          "name": "yenileme-risk-raporu.csv",
+          "mimeType": "text/csv"
+        }
+      ],
+      "eventId": "7dbb225a-e2f8-4e97-ba91-895c514bb3c2",
+      "commitSha": null,
+      "attachmentAnalysis": null,
+      "completedAt": "2026-12-09T01:47:46.636Z",
       "hourUtc": "01"
     }
   ]
