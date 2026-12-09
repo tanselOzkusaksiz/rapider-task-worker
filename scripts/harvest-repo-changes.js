@@ -46,10 +46,40 @@ function git(cwd, args) {
   }).trim();
 }
 
-function collectDeliverableFiles(deliverablesDir) {
+function orderDeliverableFilesPure(deliverables = [], declaredOrder = []) {
+  const orderMap = new Map();
+  if (Array.isArray(declaredOrder)) {
+    declaredOrder.forEach((raw, idx) => {
+      const base = path.basename(String(raw || '').trim()).toLowerCase();
+      if (base && !orderMap.has(base)) {
+        orderMap.set(base, idx);
+      }
+    });
+  }
+  const formatPriority = (name) => {
+    const ext = path.extname(String(name || '')).toLowerCase();
+    if (ext === '.html' || ext === '.htm') return 0;
+    if (ext === '.pdf') return 1;
+    if (ext === '.md' || ext === '.markdown') return 2;
+    if (ext === '.csv') return 3;
+    return 4;
+  };
+  return [...deliverables].sort((a, b) => {
+    const nameA = String(a?.fileName || '').toLowerCase();
+    const nameB = String(b?.fileName || '').toLowerCase();
+    const declA = orderMap.has(nameA) ? orderMap.get(nameA) : Number.MAX_SAFE_INTEGER;
+    const declB = orderMap.has(nameB) ? orderMap.get(nameB) : Number.MAX_SAFE_INTEGER;
+    if (declA !== declB) return declA - declB;
+    const prioDiff = formatPriority(nameA) - formatPriority(nameB);
+    if (prioDiff !== 0) return prioDiff;
+    return nameA.localeCompare(nameB);
+  });
+}
+
+function collectDeliverableFiles(deliverablesDir, declaredOrder = []) {
   if (!fs.existsSync(deliverablesDir)) return [];
   const entries = fs.readdirSync(deliverablesDir, { withFileTypes: true });
-  return entries
+  const collected = entries
     .filter((e) => e.isFile() && !e.name.startsWith('.') && !e.name.endsWith('.print.html'))
     .map((e) => {
       const fullPath = path.join(deliverablesDir, e.name);
@@ -60,6 +90,7 @@ function collectDeliverableFiles(deliverablesDir) {
         sizeBytes: stat.size,
       };
     });
+  return orderDeliverableFilesPure(collected, declaredOrder);
 }
 
 function readTaskOutcome(outputDir) {
@@ -216,8 +247,11 @@ function harvestSandboxResults(manifest, options = {}) {
     }
   }
 
-  const deliverables = collectDeliverableFiles(deliverablesDir);
   const outcome = readTaskOutcome(outputDir);
+  const declaredOrder = Array.isArray(outcome?.deliverableFiles)
+    ? outcome.deliverableFiles
+    : [];
+  const deliverables = collectDeliverableFiles(deliverablesDir, declaredOrder);
 
   return {
     outcome,
@@ -230,6 +264,7 @@ function harvestSandboxResults(manifest, options = {}) {
 module.exports = {
   harvestSandboxResults,
   collectDeliverableFiles,
+  orderDeliverableFilesPure,
   readTaskOutcome,
   applyPatchToHostBranchViaWorktree,
 };

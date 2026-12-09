@@ -145,6 +145,7 @@ class ScopedTaskProxyServer {
     projectId,
     workspaceName = '',
     allowedTables = null,
+    scopedProjectToken = '',
     ttlMs = 45 * 60 * 1000,
   }) {
     if (!workItemId || !projectId) {
@@ -157,6 +158,7 @@ class ScopedTaskProxyServer {
       projectId: String(projectId),
       workspaceName: String(workspaceName || projectId),
       allowedTables: Array.isArray(allowedTables) ? new Set(allowedTables) : null,
+      scopedProjectToken: String(scopedProjectToken || '').trim(),
       createdAt: Date.now(),
       expiresAt: Date.now() + ttlMs,
     };
@@ -178,30 +180,34 @@ class ScopedTaskProxyServer {
     return `http://127.0.0.1:${addr.port}`;
   }
 
-  async resolveProjectAuth(projectId) {
+  async resolveProjectAuth(projectId, lease = null) {
     if (this.customHandler) {
       return { backendUrl: 'http://mock.rapider.local', projectToken: 'mock-token' };
     }
-    const cached = this.projectTokenCache.get(projectId);
+    const cacheKey = lease?.workItemId ? `${projectId}:${lease.workItemId}` : projectId;
+    const cached = this.projectTokenCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached;
     }
     const { token: baseToken, creds } = await authenticateBase();
-    const projectToken = await switchActiveProject(creds, baseToken, projectId);
+    const projectToken = await switchActiveProject(creds, baseToken, projectId, {
+      workItemId: lease?.workItemId || '',
+      scopedProjectToken: lease?.scopedProjectToken || '',
+    });
     const entry = {
       backendUrl: creds.backendUrl,
       projectToken,
       expiresAt: Date.now() + 8 * 60 * 1000,
     };
-    this.projectTokenCache.set(projectId, entry);
+    this.projectTokenCache.set(cacheKey, entry);
     return entry;
   }
 
-  async upstreamFetch(projectId, endpointPath, init = {}) {
+  async upstreamFetch(projectId, endpointPath, init = {}, lease = null) {
     if (this.customHandler) {
       return this.customHandler(projectId, endpointPath, init);
     }
-    const { backendUrl, projectToken } = await this.resolveProjectAuth(projectId);
+    const { backendUrl, projectToken } = await this.resolveProjectAuth(projectId, lease);
     const headers = {
       Accept: 'application/json',
       ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),

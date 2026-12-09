@@ -84,6 +84,16 @@ function loadCredentials() {
   const username = getVal('RAPIDER_WORKER_EMAIL', 'RAPIDER_USERNAME', 'HARNESS_TEST_EMAIL');
   const password = getVal('RAPIDER_WORKER_PASSWORD', 'RAPIDER_PASSWORD', 'HARNESS_TEST_PASSWORD');
   const serviceToken = getVal('RAPIDER_SERVICE_TOKEN', 'RAPIDER_AUTH_TOKEN', 'RAPIDER_API_KEY');
+  const projectPublicApiKey = getVal(
+    'RAPIDER_PROJECT_PUBLIC_API_KEY',
+    'RAPIDER_PUBLIC_API_KEY',
+    'PUBLIC_API_KEY'
+  );
+  const projectSecretApiKey = getVal(
+    'RAPIDER_PROJECT_SECRET_API_KEY',
+    'RAPIDER_SECRET_API_KEY',
+    'SECRET_API_KEY'
+  );
   const defaultProjectId = getVal('RAPIDER_DEFAULT_PROJECT_ID', 'HARNESS_TEST_PROJECT_ID');
 
   if (!backendUrl) {
@@ -91,9 +101,10 @@ function loadCredentials() {
       'Missing RAPIDER_API_URL (or BACKEND_URL) in environment or gitignored .env file.'
     );
   }
-  if (!serviceToken && (!username || !password)) {
+  const hasProjectApiKeyPair = Boolean(projectPublicApiKey && projectSecretApiKey);
+  if (!serviceToken && !hasProjectApiKeyPair && (!username || !password)) {
     throw new Error(
-      'Missing worker credentials in environment/.env: set RAPIDER_WORKER_EMAIL + RAPIDER_WORKER_PASSWORD (or RAPIDER_SERVICE_TOKEN).'
+      'Missing worker credentials in environment/.env: set RAPIDER_WORKER_EMAIL + RAPIDER_WORKER_PASSWORD (or RAPIDER_SERVICE_TOKEN / RAPIDER_PROJECT_PUBLIC_API_KEY + RAPIDER_PROJECT_SECRET_API_KEY).'
     );
   }
 
@@ -102,6 +113,8 @@ function loadCredentials() {
     username,
     password,
     serviceToken,
+    projectPublicApiKey,
+    projectSecretApiKey,
     defaultProjectId,
   };
 }
@@ -178,6 +191,40 @@ function normalizeAuthHeader(rawToken) {
 }
 
 /**
+ * Strips any leading `Bearer ` prefix when calling raw-JWT endpoints
+ * (`/users/change-active-project`, `/admin/users/change-active-project`) whose
+ * LoopBack `JWTService.decodeToken` expects a bare JWT string.
+ *
+ * @param {string} rawToken
+ * @returns {string}
+ */
+function stripBearerPrefix(rawToken) {
+  if (!rawToken) return '';
+  return String(rawToken).trim().replace(/^Bearer\s+/i, '').trim();
+}
+
+/**
+ * Builds M2M Workspace `ProjectAPIKey` headers accepted by `@authenticate('apikey', 'jwt')`
+ * endpoints without leaking cross-tenant scopes.
+ *
+ * @param {{ publicAPIKey?: string, secretAPIKey?: string } | null | undefined} apiKeyPair
+ * @returns {Record<string, string>}
+ */
+function buildProjectApiKeyHeadersPure(apiKeyPair) {
+  const pub = String(apiKeyPair?.publicAPIKey || apiKeyPair?.projectPublicApiKey || '').trim();
+  const sec = String(apiKeyPair?.secretAPIKey || apiKeyPair?.projectSecretApiKey || '').trim();
+  if (!pub || !sec) return {};
+  return {
+    publicapikey: pub,
+    secretapikey: sec,
+    'x-rpd-project-public-api-key': pub,
+    'x-rpd-project-secret-api-key': sec,
+    'x-rpd-sender-id': '00000000-0000-0000-0000-000000000001',
+    'x-rpd-sender-name': 'Rapider AI',
+  };
+}
+
+/**
  * Acquires a base person-scoped authentication token from Rapider API.
  * Does NOT assume a hardcoded projectId; call `switchActiveProject()` per task!
  *
@@ -191,6 +238,13 @@ async function authenticateBase(credsInput) {
     return {
       token: normalizeAuthHeader(creds.serviceToken),
       personId: null,
+      creds,
+    };
+  }
+  if (!creds.username && creds.projectPublicApiKey && creds.projectSecretApiKey) {
+    return {
+      token: '',
+      personId: '00000000-0000-0000-0000-000000000001',
       creds,
     };
   }
@@ -234,30 +288,87 @@ async function authenticateBase(credsInput) {
 /**
  * Exchanges a base token for a strictly isolated project-scoped token (`projectId`).
  *
+ * Security hierarchy:
+ *   1. Pre-minted `options.scopedProjectToken` (e.g. from `/worker/claim`) -> returned directly.
+ *   2. Standard member exchange `POST /users/change-active-project`.
+ *   3. Task-verified least-privilege exchange `POST /admin/task-orchestrator/tasks/{workItemId}/project-token`
+ *      (requires active WorkItem in `projectId`; mints a short-lived non-Admin single-project JWT).
+ *   4. Legacy fallback `POST /admin/users/change-active-project` for older un-upgraded server builds.
+ *
  * @param {ReturnType<typeof loadCredentials>} creds
  * @param {string} baseToken
  * @param {string} projectId Target Workspace Project ID
+ * @param {{ workItemId?: string, scopedProjectToken?: string, fetchFn?: typeof fetchWithRetry }} [options]
  * @returns {Promise<string>} Project-scoped authorization token
  */
-async function switchActiveProject(creds, baseToken, projectId) {
+async function switchActiveProject(creds, baseToken, projectId, options = {}) {
+  if (options.scopedProjectToken && String(options.scopedProjectToken).trim()) {
+    return String(options.scopedProjectToken).trim();
+  }
   if (!projectId || !String(projectId).trim()) {
     throw new Error('switchActiveProject requires a non-empty projectId.');
   }
-  const res = await fetchWithRetry(`${creds.backendUrl}/users/change-active-project`, {
+  const targetProjectId = String(projectId).trim();
+  const bareBaseToken = stripBearerPrefix(baseToken);
+  if (!bareBaseToken && creds?.projectPublicApiKey && creds?.projectSecretApiKey) {
+    return '';
+  }
+  const fetchFn = typeof options.fetchFn === 'function' ? options.fetchFn : fetchWithRetry;
+
+  const res = await fetchFn(`${creds.backendUrl}/users/change-active-project`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: baseToken,
+      Authorization: bareBaseToken || baseToken,
     },
-    body: JSON.stringify({ projectId: String(projectId).trim() }),
+    body: JSON.stringify({ projectId: targetProjectId }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(
-      `Failed to switch active project to ${projectId} (HTTP ${res.status}): ${data?.error?.message || 'Forbidden'}`
-    );
+  if (res.ok) {
+    return data.authenticationToken || bareBaseToken || baseToken;
   }
-  return data.authenticationToken || baseToken;
+
+  if (res.status === 401 || res.status === 403) {
+    const workItemId = String(options.workItemId || '').trim();
+    if (workItemId) {
+      const taskTokRes = await fetchFn(
+        `${creds.backendUrl}/admin/task-orchestrator/tasks/${encodeURIComponent(workItemId)}/project-token`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: bareBaseToken || baseToken,
+          },
+          body: JSON.stringify({ projectId: targetProjectId }),
+        }
+      );
+      const taskTokData = await taskTokRes.json().catch(() => ({}));
+      if (taskTokRes.ok && taskTokData.authenticationToken) {
+        return taskTokData.authenticationToken;
+      }
+      // Hard-stop if the server explicitly rejected because workItemId does not belong to targetProjectId
+      if (taskTokRes.status === 403 && taskTokData?.error?.message?.includes('does not belong')) {
+        throw new Error(taskTokData.error.message);
+      }
+    }
+
+    const adminRes = await fetchFn(`${creds.backendUrl}/admin/users/change-active-project`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: bareBaseToken || baseToken,
+      },
+      body: JSON.stringify({ projectId: targetProjectId }),
+    });
+    const adminData = await adminRes.json().catch(() => ({}));
+    if (adminRes.ok && adminData.authenticationToken) {
+      return adminData.authenticationToken;
+    }
+  }
+
+  throw new Error(
+    `Failed to switch active project to ${targetProjectId} (HTTP ${res.status}): ${data?.error?.message || 'Forbidden'}`
+  );
 }
 
 module.exports = {
@@ -265,6 +376,8 @@ module.exports = {
   loadCredentials,
   loadSpacesCredentialsFromEnv,
   fetchWithRetry,
+  stripBearerPrefix,
+  buildProjectApiKeyHeadersPure,
   authenticateBase,
   switchActiveProject,
 };

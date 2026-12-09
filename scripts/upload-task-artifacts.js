@@ -17,6 +17,7 @@ const path = require('path');
 const {
   authenticateBase,
   switchActiveProject,
+  buildProjectApiKeyHeadersPure,
   fetchWithRetry,
 } = require('./rapider-api-auth');
 
@@ -39,12 +40,65 @@ function guessMimeType(filePath) {
   return MIME_BY_EXT[ext] || 'application/octet-stream';
 }
 
+function extractExtensionPure(fileNameOrPath) {
+  const ext = path.extname(String(fileNameOrPath || '').trim()).toLowerCase();
+  return ext.startsWith('.') ? ext.slice(1) : ext;
+}
+
+/**
+ * Pure helper building a canonical `WorkItem.contextRefs` deliverable entry while
+ * preserving the backend S3 storage key (`pf.path`) and marking `role: 'deliverable'`.
+ */
+function normalizeUploadedArtifactRefPure(pf = {}, localFilePath = '', folderName = 'Task Outputs') {
+  const fallbackName = path.basename(localFilePath || pf.name || pf.title || 'artifact');
+  const resolvedName = String(pf.name || pf.title || fallbackName).trim() || fallbackName;
+  const resolvedExt =
+    (typeof pf.extension === 'string' && pf.extension.trim().replace(/^\./, '').toLowerCase()) ||
+    extractExtensionPure(resolvedName) ||
+    extractExtensionPure(localFilePath);
+  const resolvedMime =
+    (typeof pf.mimeType === 'string' && pf.mimeType.trim()) ||
+    (typeof pf.type === 'string' && pf.type.includes('/') && pf.type.trim()) ||
+    guessMimeType(localFilePath || resolvedName);
+  const resolvedPath =
+    typeof pf.path === 'string' && pf.path.trim()
+      ? pf.path.trim()
+      : `/${folderName || 'Task Outputs'}/${resolvedName}`;
+  let resolvedSize = typeof pf.size === 'number' && Number.isFinite(pf.size) ? pf.size : undefined;
+  if (resolvedSize === undefined && localFilePath && fs.existsSync(localFilePath)) {
+    try {
+      resolvedSize = fs.statSync(localFilePath).size;
+    } catch (_) {}
+  }
+
+  return {
+    type: 'projectFile',
+    role: 'deliverable',
+    id: pf.id,
+    name: resolvedName,
+    ...(resolvedExt ? { extension: resolvedExt } : {}),
+    mimeType: resolvedMime,
+    path: resolvedPath,
+    ...(typeof resolvedSize === 'number' ? { size: resolvedSize } : {}),
+  };
+}
+
 /**
  * Resolves or creates a `"Task Outputs"` ProjectFolder in the target Workspace.
  */
-async function ensureWorkspaceTaskOutputsFolder(backendUrl, projectToken, folderName = 'Task Outputs') {
-  const listRes = await fetchWithRetry(`${backendUrl}/project-folders`, {
-    headers: { Authorization: projectToken },
+async function ensureWorkspaceTaskOutputsFolder(
+  backendUrl,
+  projectTokenOrHeaders,
+  folderName = 'Task Outputs',
+  fetchFn = fetchWithRetry
+) {
+  const authHeaders =
+    typeof projectTokenOrHeaders === 'string'
+      ? { Authorization: projectTokenOrHeaders }
+      : { ...(projectTokenOrHeaders || {}) };
+
+  const listRes = await fetchFn(`${backendUrl}/project-folders`, {
+    headers: authHeaders,
   });
   if (!listRes.ok) {
     throw new Error(`Unable to list Workspace ProjectFolders (HTTP ${listRes.status}).`);
@@ -71,11 +125,11 @@ async function ensureWorkspaceTaskOutputsFolder(backendUrl, projectToken, folder
 
   // Attempt to create "Task Outputs" child folder; fall back to rootFolder if restricted
   try {
-    const createRes = await fetchWithRetry(`${backendUrl}/project-folders`, {
+    const createRes = await fetchFn(`${backendUrl}/project-folders`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: projectToken,
+        ...authHeaders,
       },
       body: JSON.stringify({
         name: folderName,
@@ -104,8 +158,20 @@ async function ensureWorkspaceTaskOutputsFolder(backendUrl, projectToken, folder
  * }} params
  * @returns {Promise<Array<{ type: 'projectFile', id: string, name: string, mimeType: string, path: string, size?: number }>>}
  */
-async function uploadTaskArtifacts({ projectId, workItemId = '', filePaths = [], folderName = 'Task Outputs' }) {
-  if (!projectId) throw new Error('uploadTaskArtifacts requires projectId.');
+async function uploadTaskArtifacts({
+  projectId,
+  workItemId = '',
+  filePaths = [],
+  folderName = 'Task Outputs',
+  scopedProjectToken = '',
+  projectApiKey = null,
+  fetchFn = fetchWithRetry,
+  authFn = authenticateBase,
+  switchProjectFn = switchActiveProject,
+}) {
+  if (!projectId && !workItemId && !projectApiKey) {
+    throw new Error('uploadTaskArtifacts requires projectId, workItemId, or projectApiKey.');
+  }
   const validFiles = (filePaths || []).map((p) => path.resolve(p));
   for (const fp of validFiles) {
     if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
@@ -114,9 +180,81 @@ async function uploadTaskArtifacts({ projectId, workItemId = '', filePaths = [],
   }
   if (validFiles.length === 0) return [];
 
-  const { token: baseToken, creds } = await authenticateBase();
-  const projectToken = await switchActiveProject(creds, baseToken, projectId);
-  const targetFolder = await ensureWorkspaceTaskOutputsFolder(creds.backendUrl, projectToken, folderName);
+  const { token: baseToken, creds } = await authFn();
+
+  // 1. Prefer admin orchestrator deliverable upload endpoint when workItemId + admin JWT are present
+  //    (zero PersonProject membership requirement, strict WorkItem.projectId verification, "Rapider AI" attribution).
+  if (workItemId && baseToken) {
+    try {
+      const adminFilesPayload = validFiles.map((fp) => ({
+        fileName: path.basename(fp),
+        mimeType: guessMimeType(fp),
+        contentBase64: fs.readFileSync(fp).toString('base64'),
+      }));
+      const adminRes = await fetchFn(
+        `${creds.backendUrl}/admin/task-orchestrator/tasks/${encodeURIComponent(workItemId)}/deliverables`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: baseToken,
+          },
+          body: JSON.stringify({
+            ...(projectId ? { projectId } : {}),
+            folderName,
+            attachToWorkItem: false,
+            files: adminFilesPayload,
+          }),
+        }
+      );
+      if (adminRes.ok) {
+        const adminData = await adminRes.json().catch(() => ({}));
+        const rawRefs = Array.isArray(adminData?.attachedFiles)
+          ? adminData.attachedFiles
+          : Array.isArray(adminData)
+            ? adminData
+            : [];
+        if (rawRefs.length > 0) {
+          return rawRefs.map((pf, idx) =>
+            normalizeUploadedArtifactRefPure(pf, validFiles[idx] || '', folderName)
+          );
+        }
+      } else if (![404, 405, 501].includes(adminRes.status) && !projectId && !projectApiKey) {
+        const errText = await adminRes.text().catch(() => '');
+        throw new Error(
+          `Admin deliverable upload failed (HTTP ${adminRes.status}): ${errText}`
+        );
+      }
+    } catch (err) {
+      if (!projectId && !projectApiKey) throw err;
+    }
+  }
+
+  // 2. Project-scoped upload using either a Workspace ProjectAPIKey OR a project-scoped JWT
+  const apiKeyHeaders = buildProjectApiKeyHeadersPure(projectApiKey || creds);
+  let projectAuthHeaders = apiKeyHeaders;
+
+  if (Object.keys(projectAuthHeaders).length === 0) {
+    if (!projectId) {
+      throw new Error(
+        'uploadTaskArtifacts requires projectId or projectApiKey when admin deliverable endpoint is unavailable.'
+      );
+    }
+    const projectToken = await switchProjectFn(creds, baseToken, projectId, {
+      workItemId,
+      scopedProjectToken,
+      fetchFn,
+    });
+    projectAuthHeaders = { Authorization: projectToken };
+  }
+
+  const targetFolder = await ensureWorkspaceTaskOutputsFolder(
+    creds.backendUrl,
+    projectAuthHeaders,
+    folderName,
+    fetchFn
+  );
 
   const form = new FormData();
   const titles = [];
@@ -140,12 +278,12 @@ async function uploadTaskArtifacts({ projectId, workItemId = '', filePaths = [],
 
   form.append('content', JSON.stringify({ titles, metadata }));
 
-  const uploadRes = await fetchWithRetry(
+  const uploadRes = await fetchFn(
     `${creds.backendUrl}/project-files/upload-files/${encodeURIComponent(targetFolder.id)}`,
     {
       method: 'POST',
       headers: {
-        Authorization: projectToken,
+        ...projectAuthHeaders,
       },
       body: form,
     }
@@ -159,17 +297,13 @@ async function uploadTaskArtifacts({ projectId, workItemId = '', filePaths = [],
   const uploaded = await uploadRes.json().catch(() => []);
   const uploadedArr = Array.isArray(uploaded) ? uploaded : [uploaded].filter(Boolean);
 
-  return uploadedArr.map((pf, idx) => {
-    const fallbackName = path.basename(validFiles[idx] || 'artifact');
-    return {
-      type: 'projectFile',
-      id: pf.id,
-      name: pf.name || pf.title || fallbackName,
-      mimeType: pf.type || guessMimeType(validFiles[idx] || ''),
-      path: `/${targetFolder.name || 'Task Outputs'}/${pf.name || fallbackName}`,
-      ...(typeof pf.size === 'number' ? { size: pf.size } : {}),
-    };
-  });
+  return uploadedArr.map((pf, idx) =>
+    normalizeUploadedArtifactRefPure(
+      pf,
+      validFiles[idx] || '',
+      targetFolder.name || folderName || 'Task Outputs'
+    )
+  );
 }
 
 if (require.main === module) {
@@ -185,14 +319,18 @@ if (require.main === module) {
   const filesRaw = getArg('files') || getArg('file') || '';
   const filePaths = filesRaw.split(',').map((s) => s.trim()).filter(Boolean);
 
-  if (!projectId || filePaths.length === 0) {
-    console.error('Usage: node scripts/upload-task-artifacts.js --project=<projectId> [--id=<workItemId>] --file=<path1[,path2]>');
+  if ((!projectId && !workItemId) || filePaths.length === 0) {
+    console.error(
+      'Usage: node scripts/upload-task-artifacts.js [--project=<projectId>] [--id=<workItemId>] --file=<path1[,path2]>'
+    );
     process.exit(1);
   }
 
   uploadTaskArtifacts({ projectId, workItemId, filePaths })
     .then((refs) => {
-      console.log(`[Artifacts] Uploaded ${refs.length} artifact(s) to Workspace ${projectId}:`);
+      console.log(
+        `[Artifacts] Uploaded ${refs.length} artifact(s) to Workspace ${projectId || `(WorkItem ${workItemId})`}:`
+      );
       console.log(JSON.stringify(refs, null, 2));
     })
     .catch((err) => {
@@ -203,6 +341,8 @@ if (require.main === module) {
 
 module.exports = {
   guessMimeType,
+  extractExtensionPure,
+  normalizeUploadedArtifactRefPure,
   ensureWorkspaceTaskOutputsFolder,
   uploadTaskArtifacts,
 };
