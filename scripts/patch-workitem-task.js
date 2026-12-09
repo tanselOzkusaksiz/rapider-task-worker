@@ -137,6 +137,32 @@ async function patchWorkItemTask(options = {}) {
   let projectToken = null;
   let existingWorkItem = null;
 
+  if (!projectId) {
+    // Check admin task-orchestrator overview/history so non-member customer Workspaces resolve cleanly without --project
+    for (const ep of [
+      '/admin/task-orchestrator/history?limit=50',
+      '/admin/task-orchestrator/overview?queueLimit=100',
+    ]) {
+      try {
+        const admRes = await fetchWithRetry(`${creds.backendUrl}${ep}`, {
+          headers: { Authorization: baseToken },
+        });
+        if (!admRes.ok) continue;
+        const admJson = await admRes.json().catch(() => ({}));
+        const pool = [
+          ...(Array.isArray(admJson.history) ? admJson.history : []),
+          ...(Array.isArray(admJson.activeTasks) ? admJson.activeTasks : []),
+          ...(Array.isArray(admJson.nextQueue) ? admJson.nextQueue : []),
+        ];
+        const hit = pool.find((item) => item && item.id === workItemId && item.projectId);
+        if (hit) {
+          projectId = hit.projectId;
+          break;
+        }
+      } catch (_) {}
+    }
+  }
+
   if (projectId) {
     projectToken = await switchActiveProject(creds, baseToken, projectId, { workItemId });
     const getRes = await fetchWithRetry(`${creds.backendUrl}/work-items/${encodeURIComponent(workItemId)}`, {
