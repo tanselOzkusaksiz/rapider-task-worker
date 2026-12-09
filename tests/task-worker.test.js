@@ -27,6 +27,18 @@ const {
 const {
   resolveTargetStatusMappingPure,
 } = require('../scripts/patch-workitem-task');
+const {
+  switchActiveProject,
+  buildProjectApiKeyHeadersPure,
+} = require('../scripts/rapider-api-auth');
+const {
+  normalizeUploadedArtifactRefPure,
+  uploadTaskArtifacts,
+} = require('../scripts/upload-task-artifacts');
+const {
+  collectDeliverableFiles,
+  orderDeliverableFilesPure,
+} = require('../scripts/harvest-repo-changes');
 
 test('selectOldestOpenTaskWorkItemsPure selects strictly oldest 5 open/queued kind="task" WorkItems', () => {
   const sampleItems = [
@@ -197,5 +209,177 @@ test('extractExactUserRequest and extractWorkItemImageUrls parse WorkItem contex
   assert.deepEqual(extractWorkItemImageUrls(wi, []), [
     'https://rapider.nyc3.digitaloceanspaces.com/_qa_assets/chart.png',
   ]);
+});
+
+test('switchActiveProject falls back to task-scoped project-token and blocks cross-project mismatch', async () => {
+  const mockCreds = { backendUrl: 'http://mock.rapider.local' };
+
+  // 1. Non-member customer workspace -> 401 on /users/change-active-project -> 200 on /admin/task-orchestrator/tasks/{id}/project-token
+  const calls = [];
+  const tok = await switchActiveProject(mockCreds, 'mock-admin-auth', 'proj-customer-1', {
+    workItemId: 'wi-cust-1',
+    fetchFn: async (url) => {
+      calls.push(url);
+      if (url.endsWith('/users/change-active-project') && !url.includes('/admin/')) {
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({ error: { message: 'The user is not related for the specified projectId.' } }),
+        };
+      }
+      if (url.endsWith('/admin/task-orchestrator/tasks/wi-cust-1/project-token')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticationToken: 'scoped-non-admin-jwt' }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  assert.equal(tok, 'scoped-non-admin-jwt');
+  assert.equal(calls.length, 2);
+
+  // 2. Older server without /tasks/{id}/project-token (404) -> falls back to /admin/users/change-active-project
+  const legacyTok = await switchActiveProject(mockCreds, 'mock-admin-auth', 'proj-customer-2', {
+    workItemId: 'wi-cust-2',
+    fetchFn: async (url) => {
+      if (url.endsWith('/users/change-active-project') && !url.includes('/admin/')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (url.includes('/project-token')) {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (url.endsWith('/admin/users/change-active-project')) {
+        return { ok: true, status: 200, json: async () => ({ authenticationToken: 'legacy-admin-project-jwt' }) };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  assert.equal(legacyTok, 'legacy-admin-project-jwt');
+
+  // 3. Cross-project mismatch (403 "does not belong") must hard-stop without falling back
+  await assert.rejects(
+    () =>
+      switchActiveProject(mockCreds, 'mock-admin-auth', 'proj-wrong', {
+        workItemId: 'wi-cust-1',
+        fetchFn: async (url) => {
+          if (url.endsWith('/users/change-active-project') && !url.includes('/admin/')) {
+            return { ok: false, status: 401, json: async () => ({}) };
+          }
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({
+              error: { message: 'WorkItem "wi-cust-1" does not belong to projectId "proj-wrong".' },
+            }),
+          };
+        },
+      }),
+    /does not belong/
+  );
+});
+
+test('uploadTaskArtifacts preserves real S3 paths, marks role=deliverable, prioritizes HTML, and blocks symlinks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rapider-deliv-test-'));
+  try {
+    const htmlFile = path.join(tmpDir, 'package.html');
+    const mdFile = path.join(tmpDir, 'package.md');
+    const outsideFile = path.join(os.tmpdir(), `outside-${Date.now()}.txt`);
+    const symlinkFile = path.join(tmpDir, 'leak.txt');
+    fs.writeFileSync(htmlFile, '<html><body><h1>Report</h1></body></html>', 'utf8');
+    fs.writeFileSync(mdFile, '# Report\n', 'utf8');
+    fs.writeFileSync(outsideFile, 'host file', 'utf8');
+    fs.symlinkSync(outsideFile, symlinkFile);
+
+    // Symlinks in deliverablesDir must be ignored by collectDeliverableFiles
+    const collected = collectDeliverableFiles(tmpDir);
+    assert.deepEqual(
+      collected.map((d) => d.fileName),
+      ['package.html', 'package.md']
+    );
+
+    // Symlinks passed directly to uploadTaskArtifacts must throw immediately
+    await assert.rejects(
+      () =>
+        uploadTaskArtifacts({
+          projectId: 'proj-1',
+          workItemId: 'wi-1',
+          filePaths: [symlinkFile],
+          authFn: async () => ({ token: 'mock', creds: { backendUrl: 'http://mock.local' } }),
+        }),
+      /non-symlink/
+    );
+
+    // Admin deliverable upload endpoint path preserves S3 key + role='deliverable' + extension
+    const uploaded = await uploadTaskArtifacts({
+      projectId: 'proj-1',
+      workItemId: 'wi-1',
+      filePaths: [htmlFile, mdFile],
+      authFn: async () => ({ token: 'mock-admin', creds: { backendUrl: 'http://mock.local' } }),
+      fetchFn: async (url, init) => {
+        assert.ok(url.endsWith('/admin/task-orchestrator/tasks/wi-1/deliverables'));
+        const parsed = JSON.parse(init.body);
+        assert.equal(parsed.files.length, 2);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            attachedFiles: [
+              {
+                id: 'pf-html-1',
+                name: 'package.html',
+                extension: 'html',
+                mimeType: 'text/html',
+                path: 'project/proj-1/private/uploaded/f-1/package_pf-html-1.html',
+                size: 42,
+              },
+              {
+                id: 'pf-md-1',
+                name: 'package.md',
+                extension: 'md',
+                mimeType: 'text/markdown',
+                path: 'project/proj-1/private/uploaded/f-1/package_pf-md-1.md',
+                size: 9,
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    assert.equal(uploaded.length, 2);
+    assert.equal(uploaded[0].role, 'deliverable');
+    assert.equal(uploaded[0].extension, 'html');
+    assert.equal(uploaded[0].path, 'project/proj-1/private/uploaded/f-1/package_pf-html-1.html');
+    assert.equal(uploaded[1].role, 'deliverable');
+    assert.equal(uploaded[1].extension, 'md');
+
+    const ordered = orderDeliverableFilesPure([
+      { fileName: 'z-data.csv' },
+      { fileName: 'notes.md' },
+      { fileName: 'overview.html' },
+    ]);
+    assert.deepEqual(
+      ordered.map((d) => d.fileName),
+      ['overview.html', 'notes.md', 'z-data.csv']
+    );
+
+    const keyHeaders = buildProjectApiKeyHeadersPure({
+      publicAPIKey: 'pub-test-id',
+      secretAPIKey: 'sec-test-id',
+    });
+    assert.equal(keyHeaders.publicapikey, 'pub-test-id');
+    assert.equal(keyHeaders['x-rpd-sender-name'], 'Rapider AI');
+
+    const normalizedRef = normalizeUploadedArtifactRefPure(
+      { id: 'pf-9', name: 'summary.html', type: 'text/html', path: 'project/p1/private/uploaded/summary.html' },
+      htmlFile
+    );
+    assert.equal(normalizedRef.role, 'deliverable');
+    assert.equal(normalizedRef.path, 'project/p1/private/uploaded/summary.html');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

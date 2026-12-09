@@ -81,18 +81,37 @@ function orderDeliverableFilesPure(deliverables = [], declaredOrder = []) {
 
 function collectDeliverableFiles(deliverablesDir, declaredOrder = []) {
   if (!fs.existsSync(deliverablesDir)) return [];
+  const realRoot = fs.realpathSync(deliverablesDir);
   const entries = fs.readdirSync(deliverablesDir, { withFileTypes: true });
-  const collected = entries
-    .filter((e) => e.isFile() && !e.name.startsWith('.') && !e.name.endsWith('.print.html'))
-    .map((e) => {
-      const fullPath = path.join(deliverablesDir, e.name);
-      const stat = fs.statSync(fullPath);
-      return {
-        fileName: e.name,
-        fullPath,
-        sizeBytes: stat.size,
-      };
+  const collected = [];
+  for (const e of entries) {
+    if (!e || e.name.startsWith('.') || e.name.endsWith('.print.html')) continue;
+    const fullPath = path.join(deliverablesDir, e.name);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(fullPath);
+    } catch (_) {
+      continue;
+    }
+    // Security gate: strictly reject symlinks or non-regular files inside sandbox deliverables
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      continue;
+    }
+    let realFile;
+    try {
+      realFile = fs.realpathSync(fullPath);
+    } catch (_) {
+      continue;
+    }
+    if (realFile !== path.join(realRoot, e.name) && !realFile.startsWith(realRoot + path.sep)) {
+      continue;
+    }
+    collected.push({
+      fileName: e.name,
+      fullPath: realFile,
+      sizeBytes: lstat.size,
     });
+  }
   return orderDeliverableFilesPure(collected, declaredOrder);
 }
 

@@ -225,3 +225,20 @@ MANAGEMENT_UI_PORT=4310
    sudo systemctl enable --now rapider-task-orchestrator rapider-task-management-ui
    ```
 
+---
+
+## 8. Cross-Workspace Deliverable Upload & Zero-Trust Tenant Isolation
+
+When a task executes in a customer Workspace where the worker admin account is not a direct `PersonProject` member:
+1. **Direct WorkItem Task Manager Upload (`POST /admin/task-orchestrator/tasks/{id}/deliverables`)**:
+   - Uploads `.html`, `.md`, `.csv`, `.pdf`, `.hbs`, and `.json` deliverables directly into the `WorkItem`'s own `workItem.projectId` `"Task Outputs"` folder (`isPublic = false` in S3), attributes files to **Rapider AI**, injects anti-exfiltration CSP (`connect-src 'none'; form-action 'none'`) into `.html` deliverables, and preserves real S3 keys + `role: 'deliverable'` on `WorkItem.contextRefs`.
+2. **Least-Privilege Task-Scoped Project Token (`scopedProjectToken` / `POST /admin/task-orchestrator/tasks/{id}/project-token`)**:
+   - Mints a 1-hour single-Workspace JWT locked to `workItem.projectId` with **`PermissionScope.Admin` stripped**, used by `ScopedTaskProxyServer` and `switchActiveProject()` (falling back to `/admin/users/change-active-project` only on older server deployments, or Workspace `ProjectAPIKey` headers when configured).
+3. **Symlink Rejection & Non-Destructive Backfill (`patch-workitem-task.js`)**:
+   - `collectDeliverableFiles` and `uploadTaskArtifacts` enforce `fs.lstatSync` symlink rejection and prioritize `.html` deliverables first.
+   - To attach existing deliverable files onto an already-resolved `WorkItem` without overwriting its `outcome` or `bodyMarkdown`:
+     ```bash
+     node scripts/patch-workitem-task.js --id=<workItemId> --project=<projectId> --attach=_artifacts/<id>/report.html,_artifacts/<id>/report.md
+     ```
+
+

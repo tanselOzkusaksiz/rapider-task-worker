@@ -174,8 +174,12 @@ async function uploadTaskArtifacts({
   }
   const validFiles = (filePaths || []).map((p) => path.resolve(p));
   for (const fp of validFiles) {
-    if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+    if (!fs.existsSync(fp)) {
       throw new Error(`Artifact file does not exist: ${fp}`);
+    }
+    const lstat = fs.lstatSync(fp);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error(`Artifact file must be a regular non-symlink file: ${fp}`);
     }
   }
   if (validFiles.length === 0) return [];
