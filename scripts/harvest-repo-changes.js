@@ -18,6 +18,9 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
+const { ensureMacDeveloperDir } = require('./rapider-api-auth');
+
+ensureMacDeveloperDir();
 
 function buildGitEnv() {
   const env = {

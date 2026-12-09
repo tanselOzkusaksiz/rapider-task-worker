@@ -14,8 +14,38 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const WORKER_ROOT = path.resolve(__dirname, '..');
+
+/**
+ * On macOS inside sandboxed agent shells, `/usr/bin/git` fails when `/var/db/xcode_select_link`
+ * is unreadable unless `DEVELOPER_DIR` is set. Auto-detects Xcode/CLT in-process so callers
+ * never need to prefix shell commands with `DEVELOPER_DIR=...`.
+ */
+function ensureMacDeveloperDir() {
+  if (process.platform !== 'darwin' || process.env.DEVELOPER_DIR) {
+    return process.env.DEVELOPER_DIR || null;
+  }
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' });
+    return null;
+  } catch (_) {
+    const candidates = [
+      '/Applications/Xcode.app/Contents/Developer',
+      '/Library/Developer/CommandLineTools',
+    ];
+    for (const dir of candidates) {
+      if (fs.existsSync(dir)) {
+        process.env.DEVELOPER_DIR = dir;
+        return dir;
+      }
+    }
+  }
+  return null;
+}
+
+ensureMacDeveloperDir();
 
 /**
  * Parses a .env file into a key-value map without mutating process.env.
@@ -372,6 +402,7 @@ async function switchActiveProject(creds, baseToken, projectId, options = {}) {
 }
 
 module.exports = {
+  ensureMacDeveloperDir,
   parseEnvFile,
   loadCredentials,
   loadSpacesCredentialsFromEnv,
