@@ -670,9 +670,13 @@ async function runPlaywrightDuoE2E() {
       .click();
     const showingHeader = page.getByText(/Showing 20 of 2[34] tasks/i).first();
     await showingHeader.waitFor({ state: 'visible', timeout: 8000 });
-    await showingHeader.hover();
-    await page.mouse.wheel(0, 2400);
-    await page.waitForTimeout(450);
+    const headerBox = await showingHeader.boundingBox();
+    await page.mouse.move(
+      headerBox ? headerBox.x + headerBox.width / 2 : 260,
+      headerBox ? headerBox.y + headerBox.height + 60 : 360
+    );
+    await page.mouse.wheel(0, 2600);
+    await page.waitForTimeout(500);
     const loadMoreHist = page.getByRole('button', { name: /Load More \(20 of 2[34]\)/i }).first();
     await loadMoreHist.waitFor({ state: 'visible', timeout: 8000 });
     await loadMoreHist.click();
