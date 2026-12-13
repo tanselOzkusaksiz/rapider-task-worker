@@ -44,16 +44,17 @@ class HistoryView extends StatelessWidget {
                     ),
                   ),
                   if (canToggleFullList) ...[
-                    const SizedBox(width: 10),
-                    OutlinedButton.icon(
+                    const SizedBox(width: 6),
+                    IconButton(
                       onPressed: onToggleFullList,
                       icon: Icon(
                         isFullList
                             ? Icons.vertical_split_outlined
                             : Icons.open_in_full,
-                        size: 15,
+                        size: 18,
                       ),
-                      label: Text(isFullList ? 'Split View' : 'Full Width List'),
+                      tooltip: isFullList ? 'Split View' : 'Full Width List',
+                      visualDensity: VisualDensity.compact,
                     ),
                   ],
                 ],
@@ -108,7 +109,10 @@ class HistoryView extends StatelessWidget {
                                 children: [
                                   StatusBadge(status: item.status),
                                   Text(
-                                    item.workspaceName ?? item.projectId,
+                                    viewModel.resolveWorkspaceName(
+                                      item.projectId,
+                                      item.workspaceName,
+                                    ),
                                     style: const TextStyle(fontSize: 11),
                                   ),
                                   if (item.deliverables.isNotEmpty)

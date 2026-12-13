@@ -411,6 +411,7 @@ async function runPlaywrightDuoE2E() {
   cleanEnv.NO_PROXY = 'localhost,127.0.0.1';
 
   let browser;
+  let page;
   const consoleErrors = [];
   const pageErrors = [];
 
@@ -422,10 +423,11 @@ async function runPlaywrightDuoE2E() {
     });
     const context = await browser.newContext({
       viewport: { width: 960, height: 720 }, // iPhone Duo / Foldable Open Landscape
+      permissions: ['clipboard-read', 'clipboard-write'],
     });
-    const page = await context.newPage();
+    page = await context.newPage();
 
-    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('pageerror', (err) => pageErrors.push(err.stack || err.message));
     page.on('console', (msg) => {
       const text = msg.text();
       if (
@@ -450,9 +452,29 @@ async function runPlaywrightDuoE2E() {
     await page.getByLabel('Password').fill(backend.ephemeralPassword);
     await page.getByRole('button', { name: /Sign In with Rapider Admin/i }).click();
 
-    // Verify main dual-screen shell renders
+    // Verify main dual-screen shell renders with top-bar workspace toggle & Choose Workspace page
     await page.getByText('Rapider Task Manager').waitFor({ state: 'visible', timeout: 15000 });
-    await page.getByText('My Workspaces').waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByText('All Workspaces').first().waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByRole('button', { name: 'Choose Workspace' }).waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByRole('button', { name: 'Choose Workspace' }).click();
+    await page.getByText('Select Workspace').waitFor({ state: 'visible', timeout: 8000 });
+    await page.waitForTimeout(250);
+    await page.getByLabel('Search Workspaces').fill('Alpha CRM');
+    await page.getByRole('button', { name: 'Select' }).first().click();
+    await page.waitForTimeout(450);
+    await page
+      .getByText('Alpha CRM')
+      .or(page.locator('[aria-label*="Alpha CRM"]'))
+      .first()
+      .waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByText('All Workspaces').first().click();
+    await page.waitForTimeout(300);
+    await page
+      .getByText(/Alpha CRM/)
+      .or(page.locator('[aria-label*="Alpha CRM"]'))
+      .first()
+      .click();
+    await page.waitForTimeout(300);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '01-duo-dashboard.png') });
 
     // 1. Add New Task (Save as Draft)
@@ -527,7 +549,8 @@ async function runPlaywrightDuoE2E() {
       .or(page.locator('[aria-label*="AI Progress History (Live)"]'))
       .first()
       .waitFor({ state: 'visible', timeout: 10000 });
-    await page.getByRole('button', { name: 'Copy Overview & Comments' }).click();
+    await page.getByRole('button', { name: 'Copy' }).first().click();
+    await page.getByRole('button', { name: 'Copy Task UUID' }).click();
 
     // Test Full Width Detail <-> Split View <-> Full Width List <-> Split View
     await page.getByRole('button', { name: 'Full Width Detail' }).click();
@@ -549,6 +572,7 @@ async function runPlaywrightDuoE2E() {
     await page.waitForTimeout(450);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '05-duo-artifact-preview.png') });
     await page.getByRole('button', { name: 'Close' }).click();
+    await page.waitForTimeout(400);
 
     const [download] = await Promise.all([
       page.waitForEvent('download', { timeout: 10000 }),
@@ -614,6 +638,13 @@ async function runPlaywrightDuoE2E() {
     assert.deepEqual(consoleErrors, [], `Console/RenderFlex errors: ${consoleErrors.join('\n')}`);
 
     console.log('✅ Playwright Flutter Web Duo Landscape E2E passed with 0 errors!');
+  } catch (err) {
+    try {
+      await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '00-failure.png') });
+    } catch (_) {}
+    if (pageErrors.length) console.error('Page errors:', pageErrors);
+    if (consoleErrors.length) console.error('Console errors:', consoleErrors);
+    throw err;
   } finally {
     if (browser) await browser.close().catch(() => {});
     await new Promise((resolve) => webServer.close(resolve));

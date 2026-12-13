@@ -91,48 +91,21 @@ class _TaskDetailViewState extends State<TaskDetailView> {
   bool _attachingFile = false;
 
   Future<void> _copyText(String text, String label) async {
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Copied $label to clipboard.'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  }
-
-  String _buildCombinedOverviewAndComments(TaskDetailResponse detail) {
-    final buf = StringBuffer();
-    final task = detail.workItem;
-    buf.writeln('# ${task.title}');
-    buf.writeln('Status: ${task.status} • Workspace: ${detail.workspaceName}');
-    if (task.bodyMarkdown != null && task.bodyMarkdown!.trim().isNotEmpty) {
-      buf.writeln('\n## Task Prompt & Context\n${task.bodyMarkdown!.trim()}');
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Copied $label to clipboard.'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not copy $label: $err')),
+      );
     }
-    if (task.outcome != null && task.outcome!.trim().isNotEmpty) {
-      buf.writeln('\n## Outcome\n${task.outcome!.trim()}');
-    }
-    if (detail.events.isNotEmpty) {
-      buf.writeln('\n## Comments & Activity Timeline');
-      for (final ev in detail.events) {
-        final actor = ev.isAiHistory
-            ? 'AI Progress History (Live)'
-            : (ev.actorName ?? ev.eventType);
-        final ts = ev.createdDate != null ? ' (${ev.createdDate})' : '';
-        buf.writeln('\n### $actor$ts\n${ev.message.trim()}');
-      }
-    }
-    return buf.toString().trim();
-  }
-
-  String _buildAllCommentsText(TaskDetailResponse detail) {
-    return detail.events.map((ev) {
-      final actor = ev.isAiHistory
-          ? 'AI Progress History (Live)'
-          : (ev.actorName ?? ev.eventType);
-      final ts = ev.createdDate != null ? ' (${ev.createdDate})' : '';
-      return '### $actor$ts\n${ev.message.trim()}';
-    }).join('\n\n');
   }
 
   Future<void> _downloadArtifact(
@@ -329,6 +302,22 @@ class _TaskDetailViewState extends State<TaskDetailView> {
     await widget.detailViewModel.refresh(silent: true);
   }
 
+  Widget _headerIconBtn({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    Color? color,
+  }) {
+    return IconButton(
+      onPressed: onPressed,
+      icon: Icon(icon, size: 18, color: color),
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      padding: const EdgeInsets.all(5),
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -363,158 +352,186 @@ class _TaskDetailViewState extends State<TaskDetailView> {
         final task = detail.workItem;
         final attempts = detail.attempts;
         final activeAttempt = vm.activeAttempt;
+        final wsLabel = widget.dashboardViewModel.resolveWorkspaceName(
+          task.projectId,
+          detail.workspaceName,
+        );
 
         return DefaultTabController(
           length: 4,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Header Bar
+              // Single-Row Compact Header Bar
               Container(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
                   color: Theme.of(context).cardColor,
                   border: const Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: Row(
                   children: [
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        StatusBadge(status: task.status),
-                        if (vm.isFollowingLive)
-                          const StatusBadge(
-                            status: 'online',
-                            label: 'LIVE FOLLOWING',
-                          ),
-                        if (vm.isPossiblyStuck)
-                          const StatusBadge(
-                            status: 'possibly_stuck',
-                            label: 'POSSIBLY STUCK',
-                          ),
-                        Text(
-                          detail.workspaceName,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF475569),
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.refresh, size: 18),
-                          onPressed: () => vm.refresh(),
-                          tooltip: 'Refresh task',
-                        ),
-                        if (widget.canToggleFullDetail && !widget.isFullDetail)
-                          OutlinedButton.icon(
-                            onPressed: widget.onToggleFullDetail,
-                            icon: const Icon(Icons.open_in_full, size: 15),
-                            label: const Text('Full Width Detail'),
-                          ),
-                        if (widget.canToggleFullDetail && widget.isFullDetail) ...[
-                          OutlinedButton.icon(
-                            onPressed: widget.onToggleFullDetail,
-                            icon: const Icon(Icons.vertical_split_outlined, size: 15),
-                            label: const Text('Split View'),
-                          ),
-                          if (widget.onShowFullList != null)
-                            OutlinedButton.icon(
-                              onPressed: widget.onShowFullList,
-                              icon: const Icon(Icons.view_list_outlined, size: 15),
-                              label: const Text('Full Width List'),
-                            ),
-                        ],
-                        if (widget.showCloseButton)
-                          IconButton(
-                            icon: const Icon(Icons.close, size: 18),
-                            onPressed: widget.onClose,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      task.title,
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (task.isDraftOrStopped) ...[
-                          FilledButton.icon(
-                            onPressed: () => _control('start'),
-                            icon: const Icon(Icons.play_arrow, size: 16),
-                            label: const Text('Start'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => _control('start_top'),
-                            icon: const Icon(Icons.vertical_align_top, size: 16),
-                            label: const Text('Start #1'),
-                          ),
-                        ],
-                        if (task.isRunning) ...[
-                          FilledButton.tonalIcon(
-                            onPressed: () => _control('stop'),
-                            icon: const Icon(Icons.pause_circle_outline, size: 16),
-                            label: const Text('Stop'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => _control('kill'),
-                            icon: const Icon(Icons.stop_circle,
-                                size: 16, color: Colors.red),
-                            label: const Text('Kill',
-                                style: TextStyle(color: Colors.red)),
-                          ),
-                        ],
-                        if (task.isQueued) ...[
-                          OutlinedButton.icon(
-                            onPressed: () => _control('requeue_top'),
-                            icon: const Icon(Icons.vertical_align_top, size: 16),
-                            label: const Text('Pin #1'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => _control('stop'),
-                            icon: const Icon(Icons.pause, size: 16),
-                            label: const Text('Pause'),
-                          ),
-                        ],
-                        if (!task.isRunning && !task.isQueued && !task.isDraftOrStopped)
-                          FilledButton.tonalIcon(
-                            onPressed: () => _control('requeue_top'),
-                            icon: const Icon(Icons.replay, size: 16),
-                            label: const Text('Re-queue #1'),
-                          ),
-                        if (task.status != 'cancelled')
-                          TextButton.icon(
-                            onPressed: () => _control('cancel'),
-                            icon: const Icon(Icons.cancel_outlined,
-                                size: 16, color: Colors.red),
-                            label: const Text('Cancel',
-                                style: TextStyle(color: Colors.red)),
-                          ),
-                        if (attempts.isNotEmpty)
-                          DropdownButton<String>(
-                            value: activeAttempt?.id ?? attempts.first.id,
-                            items: attempts
-                                .map(
-                                  (a) => DropdownMenuItem(
-                                    value: a.id,
-                                    child: Text(
-                                      'Attempt #${a.attemptNo} (${a.status})',
-                                      style: const TextStyle(fontSize: 12),
-                                    ),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            StatusBadge(status: task.status),
+                            if (vm.isFollowingLive) ...[
+                              const SizedBox(width: 6),
+                              Semantics(
+                                label: 'LIVE FOLLOWING',
+                                child: const Tooltip(
+                                  message: 'LIVE FOLLOWING',
+                                  child: StatusBadge(status: 'online', label: 'LIVE'),
+                                ),
+                              ),
+                            ],
+                            if (vm.isPossiblyStuck) ...[
+                              const SizedBox(width: 6),
+                              const StatusBadge(
+                                status: 'possibly_stuck',
+                                label: 'POSSIBLY STUCK',
+                              ),
+                            ],
+                            const SizedBox(width: 8),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 260),
+                              child: Tooltip(
+                                message: '${task.title} • $wsLabel',
+                                child: Text(
+                                  task.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w700,
                                   ),
-                                )
-                                .toList(),
-                            onChanged: vm.selectAttempt,
-                          ),
-                      ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      flex: 0,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _headerIconBtn(
+                              icon: Icons.tag,
+                              tooltip: 'Copy Task UUID',
+                              onPressed: () => _copyText(task.id, 'task UUID'),
+                            ),
+                            if (task.isDraftOrStopped) ...[
+                              _headerIconBtn(
+                                icon: Icons.play_arrow_rounded,
+                                tooltip: 'Start',
+                                color: Theme.of(context).colorScheme.primary,
+                                onPressed: () => _control('start'),
+                              ),
+                              _headerIconBtn(
+                                icon: Icons.vertical_align_top_rounded,
+                                tooltip: 'Start #1',
+                                onPressed: () => _control('start_top'),
+                              ),
+                            ],
+                            if (task.isRunning) ...[
+                              _headerIconBtn(
+                                icon: Icons.pause_circle_outline,
+                                tooltip: 'Stop',
+                                onPressed: () => _control('stop'),
+                              ),
+                              _headerIconBtn(
+                                icon: Icons.stop_circle_outlined,
+                                tooltip: 'Kill',
+                                color: Colors.red,
+                                onPressed: () => _control('kill'),
+                              ),
+                            ],
+                            if (task.isQueued) ...[
+                              _headerIconBtn(
+                                icon: Icons.vertical_align_top_rounded,
+                                tooltip: 'Pin #1',
+                                onPressed: () => _control('requeue_top'),
+                              ),
+                              _headerIconBtn(
+                                icon: Icons.pause_circle_outline,
+                                tooltip: 'Pause',
+                                onPressed: () => _control('stop'),
+                              ),
+                            ],
+                            if (!task.isRunning &&
+                                !task.isQueued &&
+                                !task.isDraftOrStopped)
+                              _headerIconBtn(
+                                icon: Icons.replay_rounded,
+                                tooltip: 'Re-queue #1',
+                                onPressed: () => _control('requeue_top'),
+                              ),
+                            if (task.status != 'cancelled')
+                              _headerIconBtn(
+                                icon: Icons.cancel_outlined,
+                                tooltip: 'Cancel',
+                                color: Colors.red,
+                                onPressed: () => _control('cancel'),
+                              ),
+                            if (attempts.length > 1)
+                              PopupMenuButton<String>(
+                                tooltip: 'Select attempt',
+                                icon: const Icon(Icons.history_toggle_off, size: 18),
+                                initialValue: activeAttempt?.id ?? attempts.first.id,
+                                onSelected: vm.selectAttempt,
+                                itemBuilder: (_) => attempts
+                                    .map(
+                                      (a) => PopupMenuItem<String>(
+                                        value: a.id,
+                                        child: Text(
+                                          'Attempt #${a.attemptNo} (${a.status})',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                              ),
+                            _headerIconBtn(
+                              icon: Icons.refresh,
+                              tooltip: 'Refresh task',
+                              onPressed: () => vm.refresh(),
+                            ),
+                            if (widget.canToggleFullDetail && !widget.isFullDetail)
+                              _headerIconBtn(
+                                icon: Icons.open_in_full,
+                                tooltip: 'Full Width Detail',
+                                onPressed: widget.onToggleFullDetail,
+                              ),
+                            if (widget.canToggleFullDetail && widget.isFullDetail) ...[
+                              _headerIconBtn(
+                                icon: Icons.vertical_split_outlined,
+                                tooltip: 'Split View',
+                                onPressed: widget.onToggleFullDetail,
+                              ),
+                              if (widget.onShowFullList != null)
+                                _headerIconBtn(
+                                  icon: Icons.view_list_outlined,
+                                  tooltip: 'Full Width List',
+                                  onPressed: widget.onShowFullList,
+                                ),
+                            ],
+                            if (widget.showCloseButton)
+                              _headerIconBtn(
+                                icon: Icons.close,
+                                tooltip: 'Close detail',
+                                onPressed: widget.onClose,
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -537,30 +554,6 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                     ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            OutlinedButton.icon(
-                              onPressed: () => _copyText(
-                                _buildCombinedOverviewAndComments(detail),
-                                'overview & comments',
-                              ),
-                              icon: const Icon(Icons.copy_all_outlined, size: 16),
-                              label: const Text('Copy Overview & Comments'),
-                            ),
-                            if (detail.events.isNotEmpty)
-                              OutlinedButton.icon(
-                                onPressed: () => _copyText(
-                                  _buildAllCommentsText(detail),
-                                  'all comments',
-                                ),
-                                icon: const Icon(Icons.forum_outlined, size: 16),
-                                label: const Text('Copy All Comments'),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
                         if (task.bodyMarkdown != null &&
                             task.bodyMarkdown!.trim().isNotEmpty) ...[
                           Card(

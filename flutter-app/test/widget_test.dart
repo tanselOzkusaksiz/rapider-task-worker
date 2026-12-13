@@ -539,27 +539,29 @@ Generate report.
     await tester.tap(find.text('Markdown Full Width Task'));
     await tester.pumpAndSettle();
 
-    // Markdown rendered (no raw '## Task Description' text) + Copy button visible
+    // Markdown rendered (no raw '## Task Description' text) + Card Copy button + Copy Task UUID icon visible
     expect(find.text('Task Description'), findsOneWidget);
-    expect(find.text('Copy Overview & Comments'), findsOneWidget);
+    expect(find.text('Copy Overview & Comments'), findsNothing);
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.byTooltip('Copy Task UUID'), findsOneWidget);
 
     // Toggle Full Width Detail -> hides Queue list
-    await tester.tap(find.text('Full Width Detail'));
+    await tester.tap(find.byTooltip('Full Width Detail'));
     await tester.pumpAndSettle();
-    expect(find.text('My Workspaces'), findsNothing);
-    expect(find.text('Full Width List'), findsOneWidget);
+    expect(find.text('Queued Tasks (1)'), findsNothing);
+    expect(find.byTooltip('Full Width List'), findsOneWidget);
 
     // Toggle Full Width List -> hides Detail pane and shows Queue list
-    await tester.tap(find.text('Full Width List'));
+    await tester.tap(find.byTooltip('Full Width List'));
     await tester.pumpAndSettle();
-    expect(find.text('My Workspaces'), findsOneWidget);
-    expect(find.text('Copy Overview & Comments'), findsNothing);
+    expect(find.text('Queued Tasks (1)'), findsOneWidget);
+    expect(find.text('TASK PROMPT & CONTEXT'), findsNothing);
 
     // Restore Split View
-    await tester.tap(find.text('Split View'));
+    await tester.tap(find.byTooltip('Split View'));
     await tester.pumpAndSettle();
-    expect(find.text('My Workspaces'), findsOneWidget);
-    expect(find.text('Copy Overview & Comments'), findsOneWidget);
+    expect(find.text('Queued Tasks (1)'), findsOneWidget);
+    expect(find.text('TASK PROMPT & CONTEXT'), findsOneWidget);
 
     // Artifacts tab shows Preview, Download, and Reattach buttons
     await tester.ensureVisible(find.text('Artifacts'));
@@ -648,5 +650,269 @@ Generate report.
     expect(res2.length, 1);
     expect(res2.first.id, 'pf-2');
     expect(patchedContextRefs.length, 1);
+  });
+
+  testWidgets('Top-bar All Workspaces / Selected Workspace toggle and WorkspaceSelectorPage work',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({
+      'rapider_admin_jwt': 'mock-admin-jwt',
+    });
+
+    final requestedProjectIds = <String?>[];
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/admin/task-orchestrator/me')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'isAdmin': true,
+            'userId': 'u-1',
+            'username': 'admin@example.test',
+            'personFullName': 'Admin Operator',
+            'scopes': ['admin'],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/overview')) {
+        final pid = request.url.queryParameters['projectId'];
+        requestedProjectIds.add(pid);
+        final allTasks = [
+          {
+            'id': 't-alpha',
+            'projectId': 'proj-1',
+            'workspaceName': 'Alpha CRM',
+            'title': 'Alpha CRM Task',
+            'status': 'queued',
+            'rank': 1,
+          },
+          {
+            'id': 't-beta',
+            'projectId': 'proj-2',
+            'workspaceName': 'Beta ERP',
+            'title': 'Beta ERP Task',
+            'status': 'queued',
+            'rank': 2,
+          },
+        ];
+        final scoped = pid == null
+            ? allTasks
+            : allTasks.where((t) => t['projectId'] == pid).toList();
+        return http.Response(
+          jsonEncode({
+            'state': {'maxConcurrent': 5, 'paused': false, 'hardPaused': false},
+            'metrics': {
+              'activeCount': 0,
+              'maxConcurrent': 5,
+              'totalQueuedCount': scoped.length,
+              'draftCount': 0,
+              'onlineWorkersCount': 0,
+            },
+            'activeTasks': [],
+            'nextQueue': scoped,
+            'draftTasks': [],
+            'workspaces': [
+              {'id': 'proj-1', 'name': 'Alpha CRM', 'key': 'alpha', 'isMember': true},
+              {'id': 'proj-2', 'name': 'Beta ERP', 'key': 'beta', 'isMember': false},
+            ],
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({'ok': true, 'history': [], 'workers': [], 'notifications': []}),
+        200,
+      );
+    });
+
+    final repo = TaskManagerRepository(apiService: RapiderApiService(client: mockClient));
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpWidget(RapiderTaskManagerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    // Top bar shows All Workspaces, Select a Workspace, and Choose Workspace icon
+    expect(find.text('All Workspaces'), findsOneWidget);
+    expect(find.text('Select a Workspace'), findsOneWidget);
+    expect(find.byTooltip('Choose Workspace'), findsOneWidget);
+    expect(find.text('Alpha CRM Task'), findsOneWidget);
+    expect(find.text('Beta ERP Task'), findsOneWidget);
+
+    // Open Choose Workspace page, verify raw IDs are hidden + Copy Workspace UUID icon exists
+    await tester.tap(find.byTooltip('Choose Workspace'));
+    await tester.pumpAndSettle();
+    expect(find.text('Select Workspace'), findsOneWidget);
+    expect(find.textContaining('proj-1'), findsNothing);
+    expect(find.byTooltip('Copy Workspace UUID'), findsWidgets);
+    await tester.enterText(find.byType(TextField), 'Beta');
+    await tester.pumpAndSettle();
+    expect(find.text('Beta ERP'), findsOneWidget);
+    await tester.tap(find.text('Beta ERP'));
+    await tester.pumpAndSettle();
+
+    // Top bar now shows Beta ERP as selected workspace and filters tasks
+    expect(find.text('Beta ERP'), findsWidgets);
+    expect(find.text('Beta ERP Task'), findsOneWidget);
+    expect(find.text('Alpha CRM Task'), findsNothing);
+    expect(requestedProjectIds.last, 'proj-2');
+
+    // Toggle back to All Workspaces -> both tasks return, Beta ERP stays remembered
+    await tester.tap(find.text('All Workspaces'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha CRM Task'), findsOneWidget);
+    expect(find.text('Beta ERP Task'), findsOneWidget);
+    expect(requestedProjectIds.last, isNull);
+    expect(find.text('Beta ERP'), findsWidgets);
+
+    // Tap Beta ERP on the top SegmentedButton toggle -> switches right back to Beta ERP
+    await tester.tap(
+      find.descendant(
+        of: find.byType(SegmentedButton<String>),
+        matching: find.text('Beta ERP'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(requestedProjectIds.last, 'proj-2');
+    expect(find.text('Alpha CRM Task'), findsNothing);
+  });
+
+  testWidgets(
+      'NewTaskDialog and ReattachArtifactDialog open cleanly in debug mode without intrinsic dimension errors',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({
+      'rapider_admin_jwt': 'mock-admin-jwt',
+    });
+
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/admin/task-orchestrator/me')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'isAdmin': true,
+            'userId': 'u-1',
+            'username': 'admin@example.test',
+            'personFullName': 'Admin Operator',
+            'scopes': ['admin'],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/overview')) {
+        return http.Response(
+          jsonEncode({
+            'state': {
+              'maxConcurrent': 5,
+              'paused': false,
+              'hardPaused': false,
+              'defaultModel': 'gemini-3.8-flash-medium',
+            },
+            'availableModels': [
+              {'id': 'gemini-3.8-flash-medium', 'label': 'Gemini 3.8 Flash'},
+              {'id': 'gemini-3.8-flash-medium', 'label': 'Duplicate Model'},
+            ],
+            'metrics': {
+              'activeCount': 0,
+              'maxConcurrent': 5,
+              'totalQueuedCount': 2,
+              'draftCount': 0,
+              'onlineWorkersCount': 0,
+            },
+            'activeTasks': [],
+            'nextQueue': [
+              {
+                'id': 'wi-art-1',
+                'projectId': 'proj-1',
+                'workspaceName': 'Alpha CRM',
+                'title': 'Task With Artifact',
+                'status': 'queued',
+                'rank': 1,
+              },
+              {
+                'id': 'wi-art-2',
+                'projectId': 'proj-1',
+                'workspaceName': 'Alpha CRM',
+                'title': 'Target Follow-up Task',
+                'status': 'queued',
+                'rank': 2,
+              },
+            ],
+            'draftTasks': [],
+            'workspaces': [
+              {'id': 'proj-1', 'name': 'Alpha CRM', 'isMember': true},
+              {'id': 'proj-1', 'name': 'Alpha CRM Dup', 'isMember': true},
+            ],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/tasks/wi-art-1')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'workItem': {
+              'id': 'wi-art-1',
+              'projectId': 'proj-1',
+              'title': 'Task With Artifact',
+              'status': 'queued',
+            },
+            'workspaceName': 'Alpha CRM',
+            'attempts': [],
+            'aiHistory': [],
+            'events': [],
+            'deliverables': [
+              {
+                'id': 'file-99',
+                'name': 'analysis.md',
+                'mimeType': 'text/markdown',
+                'extension': 'md',
+                'size': 128,
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({'ok': true, 'history': [], 'workers': [], 'notifications': []}),
+        200,
+      );
+    });
+
+    final repo = TaskManagerRepository(apiService: RapiderApiService(client: mockClient));
+    await tester.binding.setSurfaceSize(const Size(1024, 768));
+    await tester.pumpWidget(RapiderTaskManagerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    // 1. Open NewTaskDialog from top AppBar button
+    await tester.tap(find.text('New Task').first);
+    await tester.pumpAndSettle();
+    expect(find.text('New Isolated Workspace Task'), findsOneWidget);
+    expect(find.text('Task Title *'), findsOneWidget);
+    expect(find.text('Enqueue Task'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel').last);
+    await tester.pumpAndSettle();
+    expect(find.text('New Isolated Workspace Task'), findsNothing);
+
+    // 2. Open ReattachArtifactDialog cleanly with candidate tasks
+    await tester.tap(find.text('Task With Artifact'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Artifacts'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Artifacts'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reattach'));
+    await tester.pumpAndSettle();
+    expect(find.text('Reattach Artifact to Task'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.text('Target Follow-up Task'),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Cancel').last);
+    await tester.pumpAndSettle();
   });
 }

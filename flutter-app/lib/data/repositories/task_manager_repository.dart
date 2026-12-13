@@ -13,6 +13,9 @@ class TaskManagerRepository {
   static const _kCustomServerUrlKey = 'rapider_custom_server_url';
   static const _kTokenKey = 'rapider_admin_jwt';
   static const _kScopeKey = 'rapider_workspace_scope';
+  static const _kWorkspaceModeKey = 'rapider_workspace_filter_mode';
+  static const _kSelectedWorkspaceIdKey = 'rapider_selected_workspace_id';
+  static const _kSelectedWorkspaceNameKey = 'rapider_selected_workspace_name';
   static String get defaultServerUrl => AppEnvironment.envServerUrl;
 
   Future<({String serverUrl, String? customServerUrl, String? token, String workspaceScope})>
@@ -57,6 +60,39 @@ class TaskManagerRepository {
     }
     await prefs.setString(_kCustomServerUrlKey, normalized);
     return normalized;
+  }
+
+  Future<({String mode, String? workspaceId, String? workspaceName})>
+      loadWorkspaceFilterPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final rawMode = prefs.getString(_kWorkspaceModeKey) ?? 'all';
+    final wsId = prefs.getString(_kSelectedWorkspaceIdKey);
+    final wsName = prefs.getString(_kSelectedWorkspaceNameKey);
+    final effectiveMode =
+        (rawMode == 'selected' && wsId != null && wsId.trim().isNotEmpty)
+            ? 'selected'
+            : 'all';
+    return (
+      mode: effectiveMode,
+      workspaceId: (wsId != null && wsId.trim().isNotEmpty) ? wsId.trim() : null,
+      workspaceName:
+          (wsName != null && wsName.trim().isNotEmpty) ? wsName.trim() : null,
+    );
+  }
+
+  Future<void> saveWorkspaceFilterPrefs({
+    required String mode,
+    String? workspaceId,
+    String? workspaceName,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kWorkspaceModeKey, mode);
+    if (workspaceId != null && workspaceId.trim().isNotEmpty) {
+      await prefs.setString(_kSelectedWorkspaceIdKey, workspaceId.trim());
+    }
+    if (workspaceName != null && workspaceName.trim().isNotEmpty) {
+      await prefs.setString(_kSelectedWorkspaceNameKey, workspaceName.trim());
+    }
   }
 
   Future<({String token, AdminProfile profile})> signIn({

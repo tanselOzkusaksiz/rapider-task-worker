@@ -33,11 +33,37 @@ class QueueDashboardViewModel extends ChangeNotifier {
     return map.values.toList();
   }
 
-  String _workspaceScope = 'mine';
-  String get workspaceScope => _workspaceScope;
+  String _workspaceFilterMode = 'all';
+  String? _rememberedProjectId;
+  String? _rememberedProjectName;
 
-  String? _selectedProjectId;
-  String? get selectedProjectId => _selectedProjectId;
+  String get workspaceScope => 'all';
+  bool get isSelectedWorkspaceMode =>
+      _workspaceFilterMode == 'selected' &&
+      _rememberedProjectId != null &&
+      _rememberedProjectId!.isNotEmpty;
+  String? get selectedProjectId =>
+      isSelectedWorkspaceMode ? _rememberedProjectId : null;
+  String? get rememberedProjectId => _rememberedProjectId;
+  List<WorkspaceInfo> get allWorkspaces => _overview?.workspaces ?? const [];
+
+  WorkspaceInfo? get rememberedWorkspace {
+    final id = _rememberedProjectId;
+    if (id == null || id.isEmpty) return null;
+    for (final w in allWorkspaces) {
+      if (w.id == id) return w;
+    }
+    return null;
+  }
+
+  String get rememberedWorkspaceLabel {
+    final match = rememberedWorkspace;
+    if (match != null && match.name.trim().isNotEmpty) return match.name;
+    if (_rememberedProjectName != null && _rememberedProjectName!.trim().isNotEmpty) {
+      return _rememberedProjectName!;
+    }
+    return 'Select a Workspace';
+  }
 
   String _searchQuery = '';
   String get searchQuery => _searchQuery;
@@ -64,20 +90,45 @@ class QueueDashboardViewModel extends ChangeNotifier {
       return;
     }
     if (changed) {
-      refresh();
-      _pollTimer?.cancel();
-      _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-        refresh(silent: true);
-      });
+      _initSessionAndRefresh();
     }
   }
 
-  List<WorkspaceInfo> get scopedWorkspaces {
-    final all = _overview?.workspaces ?? const [];
-    if (_workspaceScope == 'all') return all;
-    final mine = all.where((w) => w.isMember).toList();
-    return mine.isNotEmpty ? mine : all;
+  Future<void> _initSessionAndRefresh() async {
+    final prefs = await _repository.loadWorkspaceFilterPrefs();
+    _workspaceFilterMode = prefs.mode;
+    _rememberedProjectId = prefs.workspaceId;
+    _rememberedProjectName = prefs.workspaceName;
+    await refresh();
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      refresh(silent: true);
+    });
   }
+
+  static final RegExp _uuidPattern = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+
+  String resolveWorkspaceName(String projectId, [String? rawName]) {
+    final trimmed = (rawName ?? '').trim();
+    if (trimmed.isNotEmpty && !_uuidPattern.hasMatch(trimmed)) {
+      return trimmed;
+    }
+    for (final w in allWorkspaces) {
+      if (w.id == projectId && w.name.trim().isNotEmpty) {
+        return w.name.trim();
+      }
+    }
+    if (_rememberedProjectId == projectId &&
+        _rememberedProjectName != null &&
+        _rememberedProjectName!.trim().isNotEmpty) {
+      return _rememberedProjectName!.trim();
+    }
+    return 'Workspace';
+  }
+
+  List<WorkspaceInfo> get scopedWorkspaces => allWorkspaces;
 
   List<TaskItem> get filteredQueue {
     final list = _overview?.nextQueue ?? const [];
@@ -107,9 +158,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
     }).toList();
   }
 
-  bool get hasActiveFilters =>
-      _searchQuery.trim().isNotEmpty ||
-      (_selectedProjectId != null && _selectedProjectId!.isNotEmpty);
+  bool get hasActiveFilters => _searchQuery.trim().isNotEmpty;
 
   Future<void> refresh({bool silent = false}) async {
     if (_serverUrl == null || _token == null || _token!.isEmpty) return;
@@ -123,18 +172,24 @@ class QueueDashboardViewModel extends ChangeNotifier {
         _repository.getOverview(
           serverUrl: _serverUrl!,
           token: _token!,
-          workspaceScope: _workspaceScope,
-          projectId: _selectedProjectId,
+          workspaceScope: 'all',
+          projectId: selectedProjectId,
         ),
         _repository.getHistory(
           serverUrl: _serverUrl!,
           token: _token!,
-          workspaceScope: _workspaceScope,
-          projectId: _selectedProjectId,
+          workspaceScope: 'all',
+          projectId: selectedProjectId,
         ),
       ]);
       _overview = results[0] as OrchestratorOverview;
       _history = results[1] as List<TaskItem>;
+      if (_rememberedProjectId != null) {
+        final match = rememberedWorkspace;
+        if (match != null && match.name.trim().isNotEmpty) {
+          _rememberedProjectName = match.name;
+        }
+      }
       _errorMessage = null;
     } catch (err) {
       if (!silent) _errorMessage = err.toString();
@@ -144,22 +199,38 @@ class QueueDashboardViewModel extends ChangeNotifier {
     }
   }
 
-  void setWorkspaceScope(String scope) {
-    if (_workspaceScope == scope) return;
-    _workspaceScope = scope;
-    _selectedProjectId = null;
-    if (_serverUrl != null) {
-      _repository.saveSessionPrefs(
-        token: _token,
-        workspaceScope: scope,
-      );
-    }
+  void setAllWorkspacesMode() {
+    if (_workspaceFilterMode == 'all') return;
+    _workspaceFilterMode = 'all';
+    _repository.saveWorkspaceFilterPrefs(
+      mode: 'all',
+      workspaceId: _rememberedProjectId,
+      workspaceName: _rememberedProjectName,
+    );
     refresh();
   }
 
-  void setSelectedProjectId(String? projectId) {
-    _selectedProjectId =
-        (projectId == null || projectId.isEmpty) ? null : projectId;
+  void activateSelectedWorkspaceMode() {
+    if (_rememberedProjectId == null || _rememberedProjectId!.isEmpty) return;
+    if (_workspaceFilterMode == 'selected') return;
+    _workspaceFilterMode = 'selected';
+    _repository.saveWorkspaceFilterPrefs(
+      mode: 'selected',
+      workspaceId: _rememberedProjectId,
+      workspaceName: _rememberedProjectName,
+    );
+    refresh();
+  }
+
+  void selectWorkspace(WorkspaceInfo workspace) {
+    _rememberedProjectId = workspace.id;
+    _rememberedProjectName = workspace.name;
+    _workspaceFilterMode = 'selected';
+    _repository.saveWorkspaceFilterPrefs(
+      mode: 'selected',
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+    );
     refresh();
   }
 
@@ -170,8 +241,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
 
   void clearAllFilters() {
     _searchQuery = '';
-    _selectedProjectId = null;
-    refresh();
+    notifyListeners();
   }
 
   Future<TaskItem?> createTask({

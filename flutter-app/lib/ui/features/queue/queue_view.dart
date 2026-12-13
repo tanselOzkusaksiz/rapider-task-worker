@@ -72,58 +72,16 @@ class _QueueViewState extends State<QueueView> {
         final activeTasks = ov?.activeTasks ?? const <TaskItem>[];
         final queued = viewModel.filteredQueue;
         final drafts = viewModel.filteredDrafts;
-        final workspaces = viewModel.scopedWorkspaces;
 
         return RefreshIndicator(
           onRefresh: () => viewModel.refresh(),
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              // Workspace Scope + Filter + Search Controls
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
+              // Search + Full-Width List Toggle
+              Row(
                 children: [
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'mine', label: Text('My Workspaces')),
-                      ButtonSegment(value: 'all', label: Text('All Workspaces')),
-                    ],
-                    selected: {viewModel.workspaceScope},
-                    onSelectionChanged: (set) {
-                      if (set.isNotEmpty) viewModel.setWorkspaceScope(set.first);
-                    },
-                  ),
-                  SizedBox(
-                    width: 220,
-                    child: DropdownButtonFormField<String?>(
-                      initialValue: viewModel.selectedProjectId,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        labelText: 'Workspace',
-                      ),
-                      items: [
-                        const DropdownMenuItem<String?>(
-                          value: null,
-                          child: Text('All in Scope'),
-                        ),
-                        ...workspaces.map(
-                          (w) => DropdownMenuItem<String?>(
-                            value: w.id,
-                            child: Text(
-                              w.isMember ? '${w.name} ★' : w.name,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ),
-                      ],
-                      onChanged: viewModel.setSelectedProjectId,
-                    ),
-                  ),
-                    SizedBox(
-                    width: 220,
+                  Expanded(
                     child: TextField(
                       controller: _searchController,
                       decoration: const InputDecoration(
@@ -134,19 +92,21 @@ class _QueueViewState extends State<QueueView> {
                       onChanged: viewModel.setSearchQuery,
                     ),
                   ),
-                  if (widget.canToggleFullList)
-                    OutlinedButton.icon(
+                  if (widget.canToggleFullList) ...[
+                    const SizedBox(width: 6),
+                    IconButton(
                       onPressed: widget.onToggleFullList,
                       icon: Icon(
                         widget.isFullList
                             ? Icons.vertical_split_outlined
                             : Icons.open_in_full,
-                        size: 15,
+                        size: 18,
                       ),
-                      label: Text(
-                        widget.isFullList ? 'Split View' : 'Full Width List',
-                      ),
+                      tooltip:
+                          widget.isFullList ? 'Split View' : 'Full Width List',
+                      visualDensity: VisualDensity.compact,
                     ),
+                  ],
                 ],
               ),
 
@@ -169,13 +129,6 @@ class _QueueViewState extends State<QueueView> {
                       InputChip(
                         label: Text('Search: "${viewModel.searchQuery.trim()}"'),
                         onDeleted: () => viewModel.setSearchQuery(''),
-                      ),
-                    if (viewModel.selectedProjectId != null)
-                      InputChip(
-                        label: Text(
-                          'Workspace: ${workspaces.where((w) => w.id == viewModel.selectedProjectId).map((w) => w.name).firstOrNull ?? viewModel.selectedProjectId}',
-                        ),
-                        onDeleted: () => viewModel.setSelectedProjectId(null),
                       ),
                     TextButton(
                       onPressed: viewModel.clearAllFilters,
@@ -215,6 +168,10 @@ class _QueueViewState extends State<QueueView> {
               else
                 ...activeTasks.map((t) => _RunningTaskCard(
                       task: t,
+                      workspaceLabel: viewModel.resolveWorkspaceName(
+                        t.projectId,
+                        t.workspaceName,
+                      ),
                       selected: t.id == selectedTaskId,
                       onTap: () => onSelectTask(t.id),
                       onStop: () => viewModel.controlTask(t.id, 'stop'),
@@ -322,7 +279,10 @@ class _QueueViewState extends State<QueueView> {
                                         children: [
                                           StatusBadge(status: item.status),
                                           Text(
-                                            item.workspaceName ?? item.projectId,
+                                            viewModel.resolveWorkspaceName(
+                                              item.projectId,
+                                              item.workspaceName,
+                                            ),
                                             style: const TextStyle(fontSize: 11),
                                           ),
                                           if (item.preferredModel != null)
@@ -422,7 +382,10 @@ class _QueueViewState extends State<QueueView> {
                                   children: [
                                     StatusBadge(status: item.status),
                                     Text(
-                                      item.workspaceName ?? item.projectId,
+                                      viewModel.resolveWorkspaceName(
+                                        item.projectId,
+                                        item.workspaceName,
+                                      ),
                                       style: const TextStyle(fontSize: 11),
                                     ),
                                   ],
@@ -466,6 +429,7 @@ class _QueueViewState extends State<QueueView> {
 class _RunningTaskCard extends StatelessWidget {
   const _RunningTaskCard({
     required this.task,
+    required this.workspaceLabel,
     required this.selected,
     required this.onTap,
     required this.onStop,
@@ -473,6 +437,7 @@ class _RunningTaskCard extends StatelessWidget {
   });
 
   final TaskItem task;
+  final String workspaceLabel;
   final bool selected;
   final VoidCallback onTap;
   final VoidCallback onStop;
@@ -541,7 +506,7 @@ class _RunningTaskCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${task.workspaceName ?? task.projectId} • ${task.execution?.resolvedModel ?? task.preferredModel ?? 'default'} • ${task.execution?.workerId ?? ''}',
+                  '$workspaceLabel • ${task.execution?.resolvedModel ?? task.preferredModel ?? 'default'} • ${task.execution?.workerId ?? ''}',
                   style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
                 ),
                 if (latestAi != null) ...[
