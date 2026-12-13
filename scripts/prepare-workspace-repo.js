@@ -44,6 +44,7 @@
  *   node scripts/prepare-workspace-repo.js --project=<projectId> --step=envs
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
@@ -62,14 +63,155 @@ const MANAGED_AGENTS_BLOCK_END = '<!-- END RAPIDER WORKSPACE CONTEXT -->';
 
 const MANAGED_COMMIT_PATHS = [
   'AGENTS.md',
+  'WORKSPACE_CONTEXT.md',
   '.agents/project-data-models.md',
   '.agents/project-data-manager-guide.md',
   '.agents/workspace-datasources-and-integrations.md',
+  '.agents/database-and-ai-config.md',
+  '.agents/project-settings.json',
+  '.agents/workspace-metadata.json',
+  '.agents/sync-manifest.json',
+  'models',
+  'schemas',
+  'templates',
+  'mcp',
   '_notebooks',
   'dev.env',
   'stage.env',
   'prod.env',
 ];
+
+const SYNC_MANIFEST_VERSION = 1;
+const SENSITIVE_ENV_KEY_REGEX =
+  /(PASSWORD|PASSWD|SECRET|PRIVATE_KEY|ACCESS_KEY|AUTH_TOKEN|API_KEY|CLIENT_SECRET|CONNECTION_STRING|MONGO_URI|MONGODB_URI|DATABASE_URL|REDIS_URL|JWT_SECRET)/i;
+const SENSITIVE_ENV_VALUE_REGEX =
+  /^(?:(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|rediss):\/\/[^/\s]+:[^@\s]+@|sk-[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{20,}|xox[baprs]-[a-zA-Z0-9-]{10,})/i;
+
+function sha256Hex(content) {
+  return crypto
+    .createHash('sha256')
+    .update(Buffer.isBuffer(content) ? content : String(content ?? ''), Buffer.isBuffer(content) ? undefined : 'utf8')
+    .digest('hex');
+}
+
+function createDiffTracker(baseDir) {
+  const added = [];
+  const modified = [];
+  const deleted = [];
+  let unchanged = 0;
+
+  return {
+    added,
+    modified,
+    deleted,
+    get unchanged() {
+      return unchanged;
+    },
+    get changedCount() {
+      return added.length + modified.length + deleted.length;
+    },
+    writeFileIfChanged(absPath, content) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
+      const rel = path.relative(baseDir, absPath).replace(/\\/g, '/');
+      if (fs.existsSync(absPath)) {
+        try {
+          const existing = fs.readFileSync(absPath);
+          if (Buffer.compare(existing, buf) === 0) {
+            unchanged++;
+            return false;
+          }
+          fs.writeFileSync(absPath, buf);
+          modified.push(rel);
+          return true;
+        } catch (_) {}
+      }
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, buf);
+      added.push(rel);
+      return true;
+    },
+    deleteFileIfExists(absPath) {
+      if (!fs.existsSync(absPath)) return false;
+      const rel = path.relative(baseDir, absPath).replace(/\\/g, '/');
+      fs.unlinkSync(absPath);
+      deleted.push(rel);
+      return true;
+    },
+    summary() {
+      return {
+        added: [...added],
+        modified: [...modified],
+        deleted: [...deleted],
+        unchanged,
+        changedCount: added.length + modified.length + deleted.length,
+      };
+    },
+  };
+}
+
+function pruneEmptyDirectories(dirPath, stopAtRoot) {
+  if (!dirPath || !fs.existsSync(dirPath)) return;
+  const resolvedRoot = path.resolve(stopAtRoot);
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch (_) {
+    return;
+  }
+  for (const e of entries) {
+    if (e.isDirectory()) {
+      pruneEmptyDirectories(path.join(dirPath, e.name), resolvedRoot);
+    }
+  }
+  if (path.resolve(dirPath) !== resolvedRoot) {
+    try {
+      const after = fs.readdirSync(dirPath);
+      if (after.length === 0) {
+        fs.rmdirSync(dirPath);
+      }
+    } catch (_) {}
+  }
+}
+
+function resolveWorkspacePackageLabelPure(project, bootstrap = null) {
+  const upperPlan = String(project?.planKey || bootstrap?.planKey || '')
+    .trim()
+    .toUpperCase();
+  const lowerTier = String(project?.tier || bootstrap?.tier || '')
+    .trim()
+    .toLowerCase();
+
+  if (!upperPlan && !lowerTier) {
+    return bootstrap?.isProOrAbove === true ? 'PRO' : 'FREE';
+  }
+  if (upperPlan === 'FREE' || (!upperPlan && lowerTier !== 'paid')) {
+    return 'FREE';
+  }
+  if (upperPlan === 'PLUS' || upperPlan === 'SOLO') return 'PLUS';
+  if (upperPlan === 'ULTRA' || upperPlan === 'BUSINESS') return 'ULTRA';
+  if (upperPlan === 'ENTERPRISE') return 'ENTERPRISE';
+  if (upperPlan === 'PRO' || lowerTier === 'paid') return 'PRO';
+  return 'FREE';
+}
+
+function isProOrAboveWorkspacePure(project, bootstrap = null) {
+  const label = resolveWorkspacePackageLabelPure(project, bootstrap);
+  return label === 'PRO' || label === 'ULTRA' || label === 'ENTERPRISE';
+}
+
+function maskSensitiveEnvValuePure(key, value, isSensitive = false) {
+  if (value === undefined || value === null) return '';
+  if (isSensitive === true) return '*****';
+  const str = typeof value === 'object' ? JSON.stringify(value) : String(value);
+  if (str === '*****') return '*****';
+  if (SENSITIVE_ENV_KEY_REGEX.test(String(key || '').trim())) {
+    return '*****';
+  }
+  if (SENSITIVE_ENV_VALUE_REGEX.test(str.trim())) {
+    return '*****';
+  }
+  return value;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure Helpers & Sanitizers
@@ -466,12 +608,30 @@ function ensureRemoteGithubRepoCli({
  * If no repo exists yet, creates the repository with the expected name (`${project.key}--${projectId}`)
  * both on GitHub (when configured) and on the physical drive (`WORKSPACES/<expectedRepoName>`).
  */
+function isRemoteGitRepoNonEmpty(remoteUrl, gitEnv) {
+  if (!remoteUrl) return false;
+  try {
+    const res = spawnSync('git', ['ls-remote', '--heads', remoteUrl], {
+      encoding: 'utf8',
+      timeout: 20000,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.status !== 0) return null; // Unknown / unreachable
+    return Boolean(String(res.stdout || '').trim());
+  } catch (_) {
+    return null;
+  }
+}
+
 function preparePhysicalGitRepo({
   projectId,
   workspaceName = '',
   workspaceKey = '',
   repoName = null,
   remoteUrl = null,
+  hasConfiguredGitRepo = true,
+  isProOrAbove = true,
   githubOwner: explicitGithubOwner = '',
   allowEnvFileOwnerFallback = true,
   targetBranch = 'main',
@@ -520,6 +680,26 @@ function preparePhysicalGitRepo({
   let pulledFromRemote = false;
   let createdLocalRepo = false;
   let createdRemoteRepo = false;
+  let skippedEmptyClone = false;
+
+  // Below-Pro workspaces without an existing repo must NEVER create a client Git repository.
+  if (!existedOnDisk && !isProOrAbove && !hasConfiguredGitRepo && !remoteUrl) {
+    return {
+      repoDir: null,
+      repoName: null,
+      expectedRepoName,
+      branch,
+      existedOnDisk: false,
+      createdLocalRepo: false,
+      createdRemoteRepo: false,
+      clonedFromRemote: false,
+      pulledFromRemote: false,
+      hasOrigin: false,
+      skippedGit: true,
+      skippedEmptyClone: true,
+      skipReason: 'below_pro_no_git_repo',
+    };
+  }
 
   const gitEnv = buildNonInteractiveGitEnv();
   const githubOwner = resolveGithubOwner({
@@ -527,33 +707,40 @@ function preparePhysicalGitRepo({
     allowEnvFileFallback: allowEnvFileOwnerFallback,
   });
   let effectiveRemoteUrl =
-    remoteUrl || buildGithubRemoteUrl(githubOwner, expectedRepoName);
+    remoteUrl || (repoName ? buildGithubRemoteUrl(githubOwner, expectedRepoName) : null) ||
+    (isProOrAbove ? buildGithubRemoteUrl(githubOwner, expectedRepoName) : null);
 
   if (!repoDir) {
     // Always create missing Workspace repo under its expected `${project.key}--${projectId}` folder!
     repoDir = canonicalWorkspaceDir;
 
-    if (!offline && (effectiveRemoteUrl || githubOwner || customRemoteRepoCreator)) {
+    if (!offline && (effectiveRemoteUrl || (isProOrAbove && (githubOwner || customRemoteRepoCreator)))) {
       if (effectiveRemoteUrl) {
-        const cloneRes = spawnSync(
-          'git',
-          ['clone', '--no-tags', effectiveRemoteUrl, repoDir],
-          {
-            encoding: 'utf8',
-            timeout: 90000,
-            env: gitEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          }
-        );
-        if (cloneRes.status === 0 && fs.existsSync(path.join(repoDir, '.git'))) {
-          clonedFromRemote = true;
+        const remoteHasCommits = isRemoteGitRepoNonEmpty(effectiveRemoteUrl, gitEnv);
+        if (remoteHasCommits === false) {
+          // Remote exists but is empty (0 branches/commits) -> skip git clone cleanly
+          skippedEmptyClone = true;
         } else {
-          fs.rmSync(repoDir, { recursive: true, force: true });
+          const cloneRes = spawnSync(
+            'git',
+            ['clone', '--no-tags', effectiveRemoteUrl, repoDir],
+            {
+              encoding: 'utf8',
+              timeout: 90000,
+              env: gitEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }
+          );
+          if (cloneRes.status === 0 && fs.existsSync(path.join(repoDir, '.git'))) {
+            clonedFromRemote = true;
+          } else {
+            fs.rmSync(repoDir, { recursive: true, force: true });
+          }
         }
       }
 
-      // Remote repo did not exist yet -> create remote repo with expected name!
-      if (!clonedFromRemote && (githubOwner || customRemoteRepoCreator)) {
+      // Remote repo did not exist yet -> create remote repo ONLY for PRO+ (never for FREE/PLUS)!
+      if (!clonedFromRemote && !skippedEmptyClone && isProOrAbove && (githubOwner || customRemoteRepoCreator)) {
         const ensuredRemote = ensureRemoteGithubRepoCli({
           githubOwner,
           repoName: expectedRepoName,
@@ -566,25 +753,50 @@ function preparePhysicalGitRepo({
         if (ensuredRemote.remoteUrl) {
           effectiveRemoteUrl = ensuredRemote.remoteUrl;
         }
-        // Try cloning in case remote repo was created from a non-empty boilerplate template
+        // Try cloning ONLY if remote repo was created from a non-empty boilerplate template
         if ((ensuredRemote.created || ensuredRemote.remoteUrl) && effectiveRemoteUrl) {
-          const retryClone = spawnSync(
-            'git',
-            ['clone', '--no-tags', effectiveRemoteUrl, repoDir],
-            {
-              encoding: 'utf8',
-              timeout: 90000,
-              env: gitEnv,
-              stdio: ['ignore', 'pipe', 'pipe'],
-            }
-          );
-          if (retryClone.status === 0 && fs.existsSync(path.join(repoDir, '.git'))) {
-            clonedFromRemote = true;
+          const remoteHasCommits = isRemoteGitRepoNonEmpty(effectiveRemoteUrl, gitEnv);
+          if (remoteHasCommits === false) {
+            skippedEmptyClone = true;
           } else {
-            fs.rmSync(repoDir, { recursive: true, force: true });
+            const retryClone = spawnSync(
+              'git',
+              ['clone', '--no-tags', effectiveRemoteUrl, repoDir],
+              {
+                encoding: 'utf8',
+                timeout: 90000,
+                env: gitEnv,
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }
+            );
+            if (retryClone.status === 0 && fs.existsSync(path.join(repoDir, '.git'))) {
+              clonedFromRemote = true;
+            } else {
+              fs.rmSync(repoDir, { recursive: true, force: true });
+            }
           }
         }
       }
+    }
+
+    // If below Pro and cloning yielded nothing (null/empty remote), skip creating any local Git repo
+    if (!fs.existsSync(path.join(repoDir, '.git')) && !isProOrAbove && !clonedFromRemote) {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      return {
+        repoDir: null,
+        repoName: null,
+        expectedRepoName,
+        branch,
+        existedOnDisk: false,
+        createdLocalRepo: false,
+        createdRemoteRepo: false,
+        clonedFromRemote: false,
+        pulledFromRemote: false,
+        hasOrigin: false,
+        skippedGit: true,
+        skippedEmptyClone: true,
+        skipReason: 'below_pro_empty_or_null_repo',
+      };
     }
 
     // Initialize local physical repository on `main` (and `targetBranch`) with expected name
@@ -1427,7 +1639,7 @@ function buildWorkspaceEnvFilesPure({
   for (const s of sortedSettings) {
     const envKey = normalizeEnvVarKey(s.key);
     if (!envKey || !isValidEnvIdentifier(envKey)) continue;
-    sharedMap.set(envKey, s.value);
+    sharedMap.set(envKey, maskSensitiveEnvValuePure(envKey, s.value, Boolean(s.isSensitive)));
   }
 
   const envBuckets = {
@@ -1443,13 +1655,14 @@ function buildWorkspaceEnvFilesPure({
   for (const v of sortedEnvVars) {
     const envKey = normalizeEnvVarKey(v.key);
     if (!envKey || !isValidEnvIdentifier(envKey)) continue;
+    const maskedVal = maskSensitiveEnvValuePure(envKey, v.value, Boolean(v.isSensitive));
     const targetEnv = String(v.environmentKey || 'DEV').trim().toUpperCase();
     if (targetEnv === 'DEV' || targetEnv === 'DEVELOPMENT') {
-      envBuckets.DEV.set(envKey, v.value);
+      envBuckets.DEV.set(envKey, maskedVal);
     } else if (targetEnv === 'QA' || targetEnv === 'STAGE' || targetEnv === 'STAGING') {
-      envBuckets.STAGE.set(envKey, v.value);
+      envBuckets.STAGE.set(envKey, maskedVal);
     } else if (targetEnv === 'PROD' || targetEnv === 'PRODUCTION') {
-      envBuckets.PROD.set(envKey, v.value);
+      envBuckets.PROD.set(envKey, maskedVal);
     }
   }
 
@@ -1503,18 +1716,20 @@ function buildManagedWorkspaceAgentsSectionPure({ projectId, workspaceName = '' 
     MANAGED_AGENTS_BLOCK_START,
     `## Rapider Workspace Prepared Context (\`${workspaceName || projectId}\`)`,
     ``,
-    `Before planning or executing any task in this Workspace repository, read these deterministic Workspace context files (automatically refreshed from Rapider MongoDB & DigitalOcean Spaces S3 before each task run):`,
+    `Before planning or executing any task in this Workspace repository, read these deterministic Workspace context files (incrementally synchronized from Rapider MongoDB & DigitalOcean Spaces S3 before each task run):`,
     ``,
-    `1. **Project Data Models, Fields & Relationships:** [\`.agents/project-data-models.md\`](./.agents/project-data-models.md)`,
-    `   - Canonical schema of every entity, field type, and \`belongsTo\` / \`hasMany\` / \`referencesMany\` relationship in this Workspace.`,
+    `1. **Project Data Models, Fields & Relationships:** [\`.agents/project-data-models.md\`](./.agents/project-data-models.md), \`models/project-models.json\`, \`schemas/data-schemas.json\``,
+    `   - Canonical schema of every entity, field type, JSON Schema, validation rule, and \`belongsTo\` / \`hasMany\` / \`referencesMany\` relationship in this Workspace.`,
     `2. **Project Data Manager CRUD API Guide:** [\`.agents/project-data-manager-guide.md\`](./.agents/project-data-manager-guide.md)`,
     `   - Exact \`Entity -> dataTableName\` mapping table and instructions for querying, filtering, counting, creating, bulk-inserting, updating, and soft-deleting Workspace data via \`/project-data-manager/{dataTableName}\`.`,
-    `3. **Workspace DataSources, Integrations, MCP & APIs:** [\`.agents/workspace-datasources-and-integrations.md\`](./.agents/workspace-datasources-and-integrations.md)`,
-    `   - All configured external integrations (e.g. Jira, Slack, Google Drive, Salesforce), MCP servers, OpenAPI specs, and ingested DataSources along with tool schemas and execution commands.`,
-    `4. **Workspace Notebooks & Knowledge Hierarchy:** [\`_notebooks/INDEX.md\`](./_notebooks/INDEX.md)`,
-    `   - Synchronized Markdown notebooks, domain rules, and documents organized in their exact Workspace folder/page hierarchy under \`_notebooks/\`.`,
-    `5. **Workspace Environment & Project Settings:** \`dev.env\`, \`stage.env\`, \`prod.env\``,
-    `   - Generated from Workspace \`ProjectSetting\` (shared across environments) and \`EnvironmentVariable\` (\`DEV\`, \`QA\`/\`STAGE\`, \`PROD\`) records. **Confidentiality Rule:** Never echo secret values from \`*.env\` into user-facing replies or public reports.`,
+    `3. **Database Topology & AI Configuration:** [\`.agents/database-and-ai-config.md\`](./.agents/database-and-ai-config.md)`,
+    `   - Workspace database isolation mode, runtime \`$WORKSPACE_DATABASE_CONNECTION_STRING\` instructions (for Pro+ dedicated DBs), \`ragPipelineVersion\`, \`aiProviderSettings\`, and registered \`AgentDefinition\` specs.`,
+    `4. **Workspace DataSources, Integrations, MCP & APIs:** [\`.agents/workspace-datasources-and-integrations.md\`](./.agents/workspace-datasources-and-integrations.md)`,
+    `   - All configured external integrations (e.g. Jira, Slack, Google Drive, Salesforce), MCP servers, OpenAPI specs, auto-approve policies, and ingested DataSources along with tool schemas and execution commands.`,
+    `5. **Workspace Metadata & Notebooks Hierarchy:** [\`.agents/workspace-metadata.json\`](./.agents/workspace-metadata.json), [\`_notebooks/INDEX.md\`](./_notebooks/INDEX.md)`,
+    `   - Workspace frameworks, installed apps, workflows, scopes of work, templates, and synchronized Markdown notebooks/documents under \`_notebooks/\`.`,
+    `6. **Workspace Environment & Project Settings:** \`dev.env\`, \`stage.env\`, \`prod.env\`, [\`.agents/project-settings.json\`](./.agents/project-settings.json)`,
+    `   - Generated from Workspace \`ProjectSetting\` (shared across environments) and \`EnvironmentVariable\` (\`DEV\`, \`QA\`/\`STAGE\`, \`PROD\`) records. Secret values are masked in Git; never echo secrets into user-facing replies or public reports.`,
     MANAGED_AGENTS_BLOCK_END,
   ].join('\n');
 }
@@ -1637,10 +1852,314 @@ async function runWithConcurrency(items, limit, workerFn) {
  * Syncs all Workspace Knowledge Spaces + Legacy `ProjectDocument` files into `<repoDir>/_notebooks/`.
  * Overwrites any prior `_notebooks/` directory cleanly so deleted/moved pages never linger.
  */
-async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
+function extractDatabaseNameFromUriPure(uri) {
+  if (!uri || typeof uri !== 'string') return null;
+  const trimmed = uri.trim();
+  if (!trimmed || trimmed === '*****') return null;
+  try {
+    const parsed = new URL(trimmed);
+    const dbName = parsed.pathname.replace(/^\/+/, '').split('?')[0].trim();
+    return dbName || null;
+  } catch (_) {
+    const m = trimmed.match(/^mongodb(?:\+srv)?:\/\/[^/]+(?:\/([^?]*))?/i);
+    if (m) {
+      const dbName = (m[1] || '').replace(/^\/+/, '').trim();
+      return dbName || null;
+    }
+    return null;
+  }
+}
+
+function buildDatabaseAndAiConfigMarkdownPure({
+  projectId,
+  workspaceName = '',
+  planKey = 'FREE',
+  isProOrAbove = false,
+  dbIsolation = null,
+  projectMeta = null,
+  agentDefinitions = [],
+}) {
+  const hasCustomDb = Boolean(dbIsolation?.hasCustomDatabase);
+  const isMultiTenant = dbIsolation ? dbIsolation.isMultiTenant !== false : true;
+  const shouldScopeByProjectId = dbIsolation
+    ? dbIsolation.shouldScopeByProjectId !== false
+    : true;
+  const databaseName =
+    dbIsolation?.databaseName ||
+    (hasCustomDb
+      ? extractDatabaseNameFromUriPure(dbIsolation?.connectionString)
+      : 'rapider_free_cluster') ||
+    'rapider_free_cluster';
+
+  const safeProjectAi = redactSensitiveFields({
+    ragPipelineVersion: projectMeta?.ragPipelineVersion || 'v1',
+    aiUsageTokenLimit: projectMeta?.aiUsageTokenLimit ?? null,
+    aiTokenCostLimit: projectMeta?.aiTokenCostLimit ?? null,
+    aiDailyCostLimit: projectMeta?.aiDailyCostLimit ?? null,
+    aiMonthlyCostLimit: projectMeta?.aiMonthlyCostLimit ?? null,
+    aiProviderSettings: projectMeta?.aiProviderSettings || null,
+  });
+
+  const activeAgents = (Array.isArray(agentDefinitions) ? agentDefinitions : [])
+    .filter((a) => a && !a.isDeleted)
+    .sort((a, b) => String(a.key || a.name || '').localeCompare(String(b.key || b.name || '')));
+
+  const agentLines =
+    activeAgents.length === 0
+      ? '_No custom `AgentDefinition` records configured in this Workspace._'
+      : activeAgents
+          .map(
+            (a) =>
+              `- **\`${a.key || a.name || a.id}\`** (${a.name || a.title || 'Agent'}) — model: \`${a.model || a.defaultModel || 'workspace-default'}\``
+          )
+          .join('\n');
+
+  return normalizeLf(
+    [
+      `# Workspace Database Topology & AI Configuration`,
+      ``,
+      `- **Workspace:** ${workspaceName || projectId} (\`${projectId}\`)`,
+      `- **Package Tier:** \`${planKey}\` (Pro+ Repo Sync: \`${isProOrAbove}\`)`,
+      ``,
+      `---`,
+      ``,
+      `## 1. Database Isolation & Runtime Connection String`,
+      ``,
+      `- **Has Custom / Dedicated Database:** \`${hasCustomDb}\``,
+      `- **Database Name:** \`${databaseName}\``,
+      `- **Multi-Tenant Shared Cluster:** \`${isMultiTenant}\``,
+      `- **Requires \`projectId\` Filter on Reads/Writes:** \`${shouldScopeByProjectId}\``,
+      ``,
+      isProOrAbove && hasCustomDb
+        ? [
+            `This **${planKey}** workspace uses a **dedicated database** (\`${databaseName}\`).`,
+            `- **Runtime Access Inside Sandbox (NEVER committed to Git):**`,
+            `  - Environment variable: \`$WORKSPACE_DATABASE_CONNECTION_STRING\``,
+            `  - Read-only file: \`../tools/workspace-runtime-connection.json\``,
+            `- **Managed REST Data API:** \`/project-data-manager/{dataTableName}\` via \`rapider-task-cli.js\`.`,
+          ].join('\n')
+        : [
+            `This workspace uses Rapider's managed multi-tenant data layer (\`shouldScopeByProjectId: ${shouldScopeByProjectId}\`). Raw cluster URIs are intentionally withheld.`,
+            `- Always read/write Workspace records through \`/project-data-manager/{dataTableName}\` via \`node ../tools/rapider-task-cli.js\`.`,
+          ].join('\n'),
+      ``,
+      `---`,
+      ``,
+      `## 2. Workspace AI Configuration`,
+      ``,
+      `- **RAG Pipeline Version:** \`${safeProjectAi.ragPipelineVersion}\``,
+      `- **AI Token / Cost Quotas:** \`aiUsageTokenLimit=${safeProjectAi.aiUsageTokenLimit}\`, \`aiTokenCostLimit=${safeProjectAi.aiTokenCostLimit}\``,
+      ``,
+      `### \`aiProviderSettings\` (Sanitized)`,
+      `\`\`\`json`,
+      JSON.stringify(safeProjectAi.aiProviderSettings || {}, null, 2),
+      `\`\`\``,
+      ``,
+      `### Registered Workspace Agents (\`AgentDefinition\`)`,
+      agentLines,
+    ].join('\n')
+  );
+}
+
+function computeClientDigestHash(rows = [], extra = '') {
+  const lines = [];
+  const items = {};
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || !r.id || r.isDeleted) continue;
+    const tsRaw = r.updatedDate || r.createdDate || '';
+    const tsIso = tsRaw ? new Date(tsRaw).toISOString() : '';
+    items[String(r.id)] = tsIso;
+    lines.push(`${r.id}:${tsIso}`);
+  }
+  lines.sort();
+  if (extra) lines.push(extra);
+  return {
+    count: Object.keys(items).length,
+    items,
+    hash: sha256Hex(lines.join('\n')),
+  };
+}
+
+async function fetchWorkspaceContextDigest(projectId, api, { includeRuntimeConnection = false } = {}) {
+  const serverDigest = await safeCall(
+    () =>
+      api.getJson(
+        `/admin/task-orchestrator/workspaces/${encodeURIComponent(projectId)}/context-digest${
+          includeRuntimeConnection ? '?includeRuntimeConnection=true' : ''
+        }`
+      ),
+    null
+  );
+  if (serverDigest && serverDigest.ok && serverDigest.domains) {
+    return serverDigest;
+  }
+
+  // Fallback lightweight Direct-REST digest query
+  const fieldsFilter = encodeURIComponent(
+    JSON.stringify({ fields: { id: true, updatedDate: true, createdDate: true } })
+  );
+  const [
+    projectsRaw,
+    gitInfoRaw,
+    pmRows,
+    fieldRows,
+    relRows,
+    schemaRows,
+    dsRows,
+    capRows,
+    settingRows,
+    envRows,
+    defRows,
+    agentRows,
+    wfRows,
+    sowRows,
+    msgTplRows,
+    tplDefRows,
+    spacesRaw,
+    docRows,
+  ] = await Promise.all([
+    safeCall(() => api.getJson('/projects'), []),
+    safeCall(() => api.getJson('/git-infos'), null),
+    safeCall(() => api.getJson(`/project-models?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/project-model-fields?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/project-model-relations?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/data-schemas?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/data-sources?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/capability-definitions?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/project-settings?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/environment-variables?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/definitions?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/agent-definitions?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/workflows?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/scope-of-works?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/message-templates?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/template-definitions?filter=${fieldsFilter}`), []),
+    safeCall(() => api.getJson(`/projects/${encodeURIComponent(projectId)}/knowledge-spaces`), []),
+    safeCall(() => api.getJson(`/project-documents?filter=${fieldsFilter}`), []),
+  ]);
+
+  const matchedProject = Array.isArray(projectsRaw)
+    ? projectsRaw.find((p) => p && p.id === projectId)
+    : projectsRaw && projectsRaw.id === projectId
+      ? projectsRaw
+      : null;
+
+  const gitInfoObj = Array.isArray(gitInfoRaw) ? gitInfoRaw[0] : gitInfoRaw;
+  const planKey = resolveWorkspacePackageLabelPure(matchedProject);
+  const isProOrAbove = isProOrAboveWorkspacePure(matchedProject);
+
+  const pmDig = computeClientDigestHash(pmRows);
+  const fieldDig = computeClientDigestHash(fieldRows);
+  const relDig = computeClientDigestHash(relRows);
+  const schemaDig = computeClientDigestHash(schemaRows);
+  const dsDig = computeClientDigestHash(dsRows);
+  const capDig = computeClientDigestHash(capRows);
+  const settingDig = computeClientDigestHash(settingRows);
+  const envDig = computeClientDigestHash(envRows);
+  const defDig = computeClientDigestHash(defRows);
+  const agentDig = computeClientDigestHash(agentRows);
+  const wfDig = computeClientDigestHash(wfRows);
+  const sowDig = computeClientDigestHash(sowRows);
+  const msgTplDig = computeClientDigestHash(msgTplRows);
+  const tplDefDig = computeClientDigestHash(tplDefRows);
+  const docDig = computeClientDigestHash(docRows);
+
+  const spacesList = Array.isArray(spacesRaw)
+    ? spacesRaw
+    : Array.isArray(spacesRaw?.spaces)
+      ? spacesRaw.spaces
+      : [];
+  const spacesMap = {};
+  const spaceTokens = [];
+  for (const sp of spacesList) {
+    const k = String(sp?.spaceKey || sp?.key || '').trim();
+    if (!k) continue;
+    const rev = sp?.revision !== undefined ? Number(sp.revision) : null;
+    const upd = String(sp?.updatedAt || '');
+    const scope = String(sp?.scope || 'company');
+    spacesMap[k] = { revision: rev, updatedAt: upd, scope };
+    spaceTokens.push(`${k}:${rev}:${upd}:${scope}`);
+  }
+  spaceTokens.sort();
+
+  const projectUpdatedAt = matchedProject?.updatedDate
+    ? new Date(matchedProject.updatedDate).toISOString()
+    : '';
+
+  return {
+    ok: true,
+    projectId,
+    workspaceName: matchedProject?.name || projectId,
+    workspaceKey: matchedProject?.key || '',
+    projectMeta: matchedProject,
+    tierInfo: {
+      planKey,
+      tier: matchedProject?.tier || null,
+      isProOrAbove,
+      hasCustomDatabase: false,
+      isMultiTenant: true,
+      shouldScopeByProjectId: true,
+      databaseName: null,
+    },
+    gitInfo: {
+      exists: Boolean(gitInfoObj && gitInfoObj.repoName),
+      repoName: gitInfoObj?.repoName || null,
+      remoteUrl:
+        gitInfoObj?.remoteUrl || gitInfoObj?.sshUrl || gitInfoObj?.htmlUrl || null,
+    },
+    domains: {
+      models: {
+        hash: sha256Hex([pmDig.hash, fieldDig.hash, relDig.hash, schemaDig.hash].join('|')),
+        count: pmDig.count,
+        items: pmDig.items,
+      },
+      datasources: {
+        hash: sha256Hex([dsDig.hash, capDig.hash].join('|')),
+        count: dsDig.count,
+        items: dsDig.items,
+      },
+      settingsAndEnvs: {
+        hash: sha256Hex([settingDig.hash, envDig.hash].join('|')),
+        settingsCount: settingDig.count,
+        envsCount: envDig.count,
+      },
+      metadata: {
+        hash: sha256Hex(
+          [
+            projectUpdatedAt,
+            defDig.hash,
+            agentDig.hash,
+            wfDig.hash,
+            sowDig.hash,
+            msgTplDig.hash,
+            tplDefDig.hash,
+          ].join('|')
+        ),
+        projectUpdatedAt: projectUpdatedAt || null,
+      },
+      notebooks: {
+        hash: sha256Hex([spaceTokens.join('\n'), docDig.hash].join('|')),
+        spaces: spacesMap,
+        documents: docDig.items,
+      },
+    },
+  };
+}
+
+/**
+ * Incrementally synchronizes Workspace Knowledge Spaces + Legacy `ProjectDocument` files into `<repoDir>/_notebooks/`.
+ * Skips downloading unchanged spaces (`space.revision`) and unchanged S3 pages (`contentHash`),
+ * writes only modified/new files, and unlinks deleted files cleanly.
+ */
+async function syncWorkspaceNotebooksDiffToRepo(
+  repoDir,
+  projectId,
+  api,
+  { prevNotebooksState = null, digestNotebooks = null, diff = null } = {}
+) {
   const notebooksRoot = path.join(repoDir, '_notebooks');
-  fs.rmSync(notebooksRoot, { recursive: true, force: true });
   fs.mkdirSync(notebooksRoot, { recursive: true });
+  const tracker = diff || createDiffTracker(repoDir);
 
   const spacesRaw = await safeCall(
     () => api.getJson(`/projects/${encodeURIComponent(projectId)}/knowledge-spaces`),
@@ -1656,6 +2175,12 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
     String(a?.spaceKey || a?.key || '').localeCompare(String(b?.spaceKey || b?.key || ''))
   );
 
+  const prevSpaces = (prevNotebooksState && prevNotebooksState.spaces) || {};
+  const prevDocs = (prevNotebooksState && prevNotebooksState.documents) || {};
+  const nextSpaces = {};
+  const nextDocs = {};
+  const activeRelFiles = new Set(['INDEX.md']);
+
   const indexLines = [
     `# Workspace Notebooks Index (\`_notebooks/\`)`,
     ``,
@@ -1665,10 +2190,40 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
 
   let syncedPagesCount = 0;
   let syncedSpacesCount = 0;
+  let downloadedPagesCount = 0;
+  let reusedPagesCount = 0;
 
   for (const spaceDesc of sortedSpaces) {
     const spaceKey = spaceDesc?.spaceKey || spaceDesc?.key;
     if (!spaceKey) continue;
+    const safeSpaceDir = sanitizePathSegment(spaceKey, 'space');
+    const prevSp = prevSpaces[spaceKey] || null;
+    const spaceRev =
+      spaceDesc?.revision !== undefined && spaceDesc?.revision !== null
+        ? Number(spaceDesc.revision)
+        : digestNotebooks?.spaces?.[spaceKey]?.revision ?? null;
+
+    const canReuseEntireSpace =
+      prevSp &&
+      spaceRev !== null &&
+      prevSp.revision !== null &&
+      prevSp.revision === spaceRev &&
+      Array.isArray(prevSp.indexLines) &&
+      prevSp.pages &&
+      Object.values(prevSp.pages).every((p) => p?.relPath && fs.existsSync(path.join(notebooksRoot, p.relPath)));
+
+    if (canReuseEntireSpace) {
+      syncedSpacesCount++;
+      nextSpaces[spaceKey] = prevSp;
+      for (const p of Object.values(prevSp.pages)) {
+        activeRelFiles.add(p.relPath);
+        syncedPagesCount++;
+        reusedPagesCount++;
+      }
+      indexLines.push(...prevSp.indexLines);
+      continue;
+    }
+
     const isPrivate = spaceDesc?.scope === 'user' || Boolean(spaceDesc?.private);
     const spaceBaseRoute = isPrivate
       ? `/projects/${encodeURIComponent(projectId)}/knowledge-spaces/private/${encodeURIComponent(spaceKey)}`
@@ -1678,52 +2233,111 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
     if (!manifest || !Array.isArray(manifest.notebooks)) continue;
 
     syncedSpacesCount++;
-    const safeSpaceDir = sanitizePathSegment(spaceKey, 'space');
     fs.mkdirSync(path.join(notebooksRoot, safeSpaceDir), { recursive: true });
 
-    indexLines.push(`## Space: ${manifest.name || spaceDesc.name || spaceKey} (\`${spaceKey}\`)`);
-    if (manifest.description || spaceDesc.description) {
-      indexLines.push(`_${String(manifest.description || spaceDesc.description).trim()}_`);
-    }
-    indexLines.push(``);
+    const spaceIndexLines = [
+      `## Space: ${manifest.name || spaceDesc.name || spaceKey} (\`${spaceKey}\`)`,
+      ...(manifest.description || spaceDesc.description
+        ? [`_${String(manifest.description || spaceDesc.description).trim()}_`]
+        : []),
+      ``,
+    ];
+    const nextSpacePages = {};
+    const prevSpacePages = (prevSp && prevSp.pages) || {};
 
     // 1. Export Space Root Index (`_space` / `index`) as `_notebooks/<spaceKey>/README.md`
     const spaceRootNb = manifest.notebooks.find((n) => n && n.key === '_space');
     if (spaceRootNb && Array.isArray(spaceRootNb.pages)) {
       const idxNode = spaceRootNb.pages.find((p) => p && p.key === 'index');
       if (idxNode) {
-        const idxPage = await safeCall(
-          () => api.getJson(`${spaceBaseRoute}/pages/${encodeURIComponent(idxNode.key)}`),
-          null
-        );
-        if (idxPage) {
-          const md = formatNotebookPageMarkdownPure(
-            idxPage.frontmatter || idxNode,
-            idxPage.body ?? idxPage.content ?? ''
-          );
-          fs.writeFileSync(path.join(notebooksRoot, safeSpaceDir, 'README.md'), md, 'utf8');
+        const idxRel = `${safeSpaceDir}/README.md`;
+        const prevIdxMeta = prevSpacePages._space_index;
+        const idxHash = idxNode.contentHash || null;
+        const idxRev = idxNode.pageRevision ?? null;
+        const idxUnchanged =
+          prevIdxMeta &&
+          prevIdxMeta.relPath === idxRel &&
+          ((idxHash && prevIdxMeta.contentHash === idxHash) ||
+            (!idxHash && idxRev !== null && prevIdxMeta.pageRevision === idxRev)) &&
+          fs.existsSync(path.join(notebooksRoot, idxRel));
+
+        if (idxUnchanged) {
+          reusedPagesCount++;
+          nextSpacePages._space_index = prevIdxMeta;
+          activeRelFiles.add(idxRel);
           syncedPagesCount++;
-          indexLines.push(`- [Space Summary (\`README.md\`)](./${safeSpaceDir}/README.md)`);
+          spaceIndexLines.push(`- [Space Summary (\`README.md\`)](./${idxRel})`);
+        } else {
+          const idxPage = await safeCall(
+            () => api.getJson(`${spaceBaseRoute}/pages/${encodeURIComponent(idxNode.key)}`),
+            null
+          );
+          if (idxPage) {
+            downloadedPagesCount++;
+            const md = formatNotebookPageMarkdownPure(
+              idxPage.frontmatter || idxNode,
+              idxPage.body ?? idxPage.content ?? ''
+            );
+            tracker.writeFileIfChanged(path.join(notebooksRoot, idxRel), md);
+            nextSpacePages._space_index = {
+              relPath: idxRel,
+              contentHash: idxHash,
+              pageRevision: idxRev,
+            };
+            activeRelFiles.add(idxRel);
+            syncedPagesCount++;
+            spaceIndexLines.push(`- [Space Summary (\`README.md\`)](./${idxRel})`);
+          }
         }
       }
     }
 
-    // 2. Materialize all notebooks & nested pages
+    // 2. Materialize all notebooks & nested pages incrementally by contentHash
     const userNotebooks = manifest.notebooks
       .filter((n) => n && n.key && n.key !== '_space')
       .sort((a, b) => String(a.key).localeCompare(String(b.key)));
+
+    const nodeMetaByKey = new Map();
+    const indexNodes = (nodes) => {
+      for (const n of Array.isArray(nodes) ? nodes : []) {
+        if (n && n.key) nodeMetaByKey.set(n.key, n);
+        if (Array.isArray(n?.children)) indexNodes(n.children);
+      }
+    };
+    for (const nb of userNotebooks) indexNodes(nb.pages || []);
 
     for (const nb of userNotebooks) {
       const treeEntries = computeNotebookTreeEntriesPure(spaceKey, nb.key, nb.pages || []);
       if (treeEntries.length === 0) continue;
 
-      indexLines.push(`### Notebook: ${nb.name || nb.key} (\`${nb.key}\`)`);
+      spaceIndexLines.push(`### Notebook: ${nb.name || nb.key} (\`${nb.key}\`)`);
 
       await runWithConcurrency(treeEntries, 6, async (entry) => {
+        const nodeMeta = nodeMetaByKey.get(entry.pageKey) || {};
+        const pageContentHash = nodeMeta.contentHash || null;
+        const pageRev = nodeMeta.pageRevision ?? null;
+        const compositeKey = `${nb.key}:${entry.pageKey}`;
+        const prevMeta = prevSpacePages[compositeKey];
+        const destAbs = path.join(notebooksRoot, entry.relPath);
+
+        const isUnchangedOnDisk =
+          prevMeta &&
+          prevMeta.relPath === entry.relPath &&
+          ((pageContentHash && prevMeta.contentHash === pageContentHash) ||
+            (!pageContentHash && pageRev !== null && prevMeta.pageRevision === pageRev)) &&
+          fs.existsSync(destAbs);
+
+        if (isUnchangedOnDisk) {
+          reusedPagesCount++;
+          nextSpacePages[compositeKey] = prevMeta;
+          return;
+        }
+
         const pageData = await safeCall(
           () => api.getJson(`${spaceBaseRoute}/pages/${encodeURIComponent(entry.pageKey)}`),
           null
         );
+        downloadedPagesCount++;
         const fm = (pageData && pageData.frontmatter) || {
           id: entry.pageKey,
           key: entry.pageKey,
@@ -1740,21 +2354,32 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
             ? pageData.body ?? pageData.content
             : `# ${entry.title}\n`;
 
-        const fullFilePath = path.join(notebooksRoot, entry.relPath);
-        fs.mkdirSync(path.dirname(fullFilePath), { recursive: true });
-        fs.writeFileSync(fullFilePath, formatNotebookPageMarkdownPure(fm, body), 'utf8');
+        tracker.writeFileIfChanged(destAbs, formatNotebookPageMarkdownPure(fm, body));
+        nextSpacePages[compositeKey] = {
+          relPath: entry.relPath,
+          contentHash: pageContentHash,
+          pageRevision: pageRev,
+        };
       });
 
       for (const entry of treeEntries) {
+        activeRelFiles.add(entry.relPath);
         syncedPagesCount++;
         const indent = '  '.repeat(entry.depth);
-        indexLines.push(`${indent}- [${entry.title}](./${entry.relPath}) (\`${entry.kind}\`)`);
+        spaceIndexLines.push(`${indent}- [${entry.title}](./${entry.relPath}) (\`${entry.kind}\`)`);
       }
-      indexLines.push(``);
+      spaceIndexLines.push(``);
     }
+
+    nextSpaces[spaceKey] = {
+      revision: manifest.revision ?? spaceRev ?? null,
+      pages: nextSpacePages,
+      indexLines: spaceIndexLines,
+    };
+    indexLines.push(...spaceIndexLines);
   }
 
-  // 3. Also sync any legacy `ProjectFolder` + `ProjectDocument` files stored in MongoDB + S3
+  // 3. Incrementally sync legacy `ProjectFolder` + `ProjectDocument` files stored in MongoDB + S3
   const [legacyFolders, legacyDocs] = await Promise.all([
     safeCall(() => api.getJson('/project-folders'), []),
     safeCall(() => api.getJson('/project-documents'), []),
@@ -1771,12 +2396,6 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
     indexLines.push(``);
 
     await runWithConcurrency(docsList, 6, async (doc) => {
-      const buf = await safeCall(
-        () => api.getBuffer(`/project-documents/content/${encodeURIComponent(doc.id)}`),
-        null
-      );
-      if (!buf) return;
-
       const folderRel = resolveFolderRelDir(doc.projectFolderId || doc.folderId);
       const rawFileName = String(doc.fileName || doc.name || doc.title || `${doc.id}.md`).trim();
       const safeFile = rawFileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
@@ -1784,13 +2403,36 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
         ? `_documents/${folderRel}/${safeFile}`
         : `_documents/${safeFile}`;
       const absDocPath = path.join(notebooksRoot, relDocPath);
-      fs.mkdirSync(path.dirname(absDocPath), { recursive: true });
-      fs.writeFileSync(absDocPath, buf);
+      const docUpdatedAt = doc.updatedDate ? new Date(doc.updatedDate).toISOString() : '';
+      const prevDoc = prevDocs[doc.id];
+
+      if (
+        prevDoc &&
+        prevDoc.relPath === relDocPath &&
+        docUpdatedAt &&
+        prevDoc.updatedAt === docUpdatedAt &&
+        fs.existsSync(absDocPath)
+      ) {
+        doc._syncedRelPath = relDocPath;
+        nextDocs[doc.id] = prevDoc;
+        reusedPagesCount++;
+        return;
+      }
+
+      const buf = await safeCall(
+        () => api.getBuffer(`/project-documents/content/${encodeURIComponent(doc.id)}`),
+        null
+      );
+      if (!buf) return;
+      downloadedPagesCount++;
+      tracker.writeFileIfChanged(absDocPath, buf);
       doc._syncedRelPath = relDocPath;
+      nextDocs[doc.id] = { relPath: relDocPath, updatedAt: docUpdatedAt };
     });
 
     for (const doc of docsList) {
       if (doc._syncedRelPath) {
+        activeRelFiles.add(doc._syncedRelPath);
         syncedLegacyDocsCount++;
         indexLines.push(`- [${doc.title || doc.name || doc.id}](./${doc._syncedRelPath})`);
       }
@@ -1798,31 +2440,54 @@ async function syncWorkspaceNotebooksToRepo(repoDir, projectId, api) {
     indexLines.push(``);
   }
 
+  // Delete any files under `_notebooks/` that no longer exist in activeSpaces or activeDocs
+  const walkAndPrune = (currDir, relPrefix) => {
+    if (!fs.existsSync(currDir)) return;
+    for (const entry of fs.readdirSync(currDir, { withFileTypes: true })) {
+      const nextAbs = path.join(currDir, entry.name);
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walkAndPrune(nextAbs, nextRel);
+      } else if (!activeRelFiles.has(nextRel)) {
+        tracker.deleteFileIfExists(nextAbs);
+      }
+    }
+  };
+  walkAndPrune(notebooksRoot, '');
+  pruneEmptyDirectories(notebooksRoot, notebooksRoot);
+
   if (syncedSpacesCount === 0 && syncedLegacyDocsCount === 0) {
     indexLines.push(`_No notebooks or documents have been created in this Workspace yet._`);
     indexLines.push(``);
   }
 
-  fs.writeFileSync(
+  tracker.writeFileIfChanged(
     path.join(notebooksRoot, 'INDEX.md'),
-    normalizeLf(indexLines.join('\n')),
-    'utf8'
+    normalizeLf(indexLines.join('\n'))
   );
 
   return {
     spacesCount: syncedSpacesCount,
     pagesCount: syncedPagesCount,
     legacyDocumentsCount: syncedLegacyDocsCount,
+    downloadedPagesCount,
+    reusedPagesCount,
+    nextNotebooksState: {
+      spaces: nextSpaces,
+      documents: nextDocs,
+    },
   };
 }
 
+const syncWorkspaceNotebooksToRepo = syncWorkspaceNotebooksDiffToRepo;
+
 /**
- * Commits all prepared/overwritten Workspace context files onto the active branch
+ * Commits all prepared/overwritten/deleted Workspace context files onto the active branch
  * inside `repoDir`. Uses `git add -A` plus explicit `git add -f` on managed files so
  * pre-existing `.gitignore` rules (e.g. `*.env`) never block committing refreshed
  * Workspace files onto the branch.
  */
-function commitPreparedWorkspaceFiles(repoDir, targetBranch, projectId) {
+function commitPreparedWorkspaceFiles(repoDir, targetBranch, projectId, diffStats = null) {
   ensureGitAuthorConfig(repoDir);
 
   git(repoDir, ['add', '-A']);
@@ -1836,11 +2501,14 @@ function commitPreparedWorkspaceFiles(repoDir, targetBranch, projectId) {
   const dirty = git(repoDir, ['status', '--porcelain']);
   let committed = false;
   if (dirty) {
+    const statLabel = diffStats
+      ? ` (+${diffStats.added.length} ~${diffStats.modified.length} -${diffStats.deleted.length})`
+      : '';
     git(repoDir, [
       'commit',
       '--no-gpg-sign',
       '-m',
-      `chore(workspace-prep): sync models, datasources, notebooks, and env files for ${projectId}`,
+      `chore(workspace-sync): apply context diff${statLabel} for ${projectId}`,
     ]);
     committed = true;
   }
@@ -1854,13 +2522,610 @@ function commitPreparedWorkspaceFiles(repoDir, targetBranch, projectId) {
 }
 
 /**
+ * Incrementally synchronizes all Workspace domains (models/schemas/AI config/DB topology,
+ * datasources/MCP tools, notebooks, project settings/env vars, and metadata) into `targetDir`,
+ * updating only the diff from `.agents/sync-manifest.json`.
+ */
+async function syncWorkspaceContextDiffToRepo({
+  targetDir,
+  projectId,
+  workspaceName = '',
+  planKey = 'FREE',
+  isProOrAbove = false,
+  projectMeta = null,
+  api,
+  digest = null,
+  step = 'all',
+}) {
+  const agentsDir = path.join(targetDir, '.agents');
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const manifestPath = path.join(agentsDir, 'sync-manifest.json');
+
+  let prevManifest = null;
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (parsed && parsed.version === SYNC_MANIFEST_VERSION) {
+        prevManifest = parsed;
+      }
+    } catch (_) {}
+  }
+
+  const tracker = createDiffTracker(targetDir);
+  const runAll = step === 'all';
+  const prevDomains = (prevManifest && prevManifest.domains) || {};
+  const digDomains = (digest && digest.domains) || {};
+  const statsOut = {
+    modelsCount: prevManifest?.counts?.modelsCount || 0,
+    dataSourcesCount: prevManifest?.counts?.dataSourcesCount || 0,
+    notebooksSpacesCount: prevManifest?.counts?.notebooksSpacesCount || 0,
+    notebooksPagesCount: prevManifest?.counts?.notebooksPagesCount || 0,
+    projectSettingsCount: prevManifest?.counts?.projectSettingsCount || 0,
+    environmentVariablesCount: prevManifest?.counts?.environmentVariablesCount || 0,
+    downloadedNotebookPages: 0,
+    reusedNotebookPages: 0,
+    updatedDomains: [],
+    skippedDomains: [],
+  };
+
+  // Resolve runtime DB isolation + connection string (kept strictly in memory; NEVER written to Git)
+  const dbConnInfo = await safeCall(
+    () => api.getJson('/project-data-manager/database-connection-string'),
+    null
+  );
+  const digestConnStr =
+    digest?.runtimeConnectionString || digest?.runtimeConnection?.connectionString || '';
+  const effectiveConnStr =
+    isProOrAbove && dbConnInfo?.hasCustomDatabase && dbConnInfo?.connectionString
+      ? String(dbConnInfo.connectionString).trim()
+      : digestConnStr && isProOrAbove
+        ? String(digestConnStr).trim()
+        : '';
+  const dbTopology = {
+    hasCustomDatabase: Boolean(dbConnInfo?.hasCustomDatabase ?? digest?.tierInfo?.hasCustomDatabase),
+    isFreeTier: Boolean(dbConnInfo?.isFreeTier ?? planKey === 'FREE'),
+    isPlusTier: Boolean(dbConnInfo?.isPlusTier ?? planKey === 'PLUS'),
+    isMultiTenant: dbConnInfo ? dbConnInfo.isMultiTenant !== false : digest?.tierInfo?.isMultiTenant !== false,
+    shouldScopeByProjectId: dbConnInfo
+      ? dbConnInfo.shouldScopeByProjectId !== false
+      : digest?.tierInfo?.shouldScopeByProjectId !== false,
+    databaseName:
+      digest?.tierInfo?.databaseName ||
+      extractDatabaseNameFromUriPure(effectiveConnStr) ||
+      'rapider_free_cluster',
+    connectionString: effectiveConnStr,
+  };
+
+  // Domain 1: Models + DataSchemas + AI Context + Database/AI Config
+  const modelsNeedSync =
+    step === 'models' ||
+    (runAll &&
+      (!prevManifest ||
+        !prevDomains.modelsHash ||
+        prevDomains.modelsHash !== digDomains.models?.hash ||
+        !fs.existsSync(path.join(agentsDir, 'project-data-models.md')) ||
+        !fs.existsSync(path.join(agentsDir, 'database-and-ai-config.md')) ||
+        !fs.existsSync(path.join(targetDir, 'models/project-models.json'))));
+
+  if (runAll || step === 'models') {
+    if (!modelsNeedSync) {
+      statsOut.skippedDomains.push('models');
+    } else {
+      statsOut.updatedDomains.push('models');
+      const modelsFilter = JSON.stringify({
+        fields: {
+          id: true,
+          name: true,
+          title: true,
+          dataTableName: true,
+          basePath: true,
+          description: true,
+          domainName: true,
+          domainKey: true,
+          isStrict: true,
+          titleFieldId: true,
+          dataSourceId: true,
+          jsonSchema: true,
+          dataSchema: true,
+          customDataSchemas: true,
+        },
+        include: [
+          { relation: 'fields' },
+          { relation: 'relations' },
+          { relation: 'endpoints' },
+        ],
+      });
+      const fallbackModelsFilter = JSON.stringify({
+        fields: {
+          id: true,
+          name: true,
+          title: true,
+          dataTableName: true,
+          basePath: true,
+          description: true,
+          domainName: true,
+          domainKey: true,
+        },
+      });
+
+      const [aiModelsContextMd, modelsRawPrimary, dataSchemasRaw, agentDefsRaw] =
+        await Promise.all([
+          safeCall(() => api.getText('/project-models/model-descriptions-for-ai-context'), null),
+          safeCall(() => api.getJson(`/project-models?filter=${encodeURIComponent(modelsFilter)}`), null),
+          safeCall(() => api.getJson('/data-schemas'), []),
+          safeCall(() => api.getJson('/agent-definitions'), []),
+        ]);
+
+      const modelsRaw = Array.isArray(modelsRawPrimary)
+        ? modelsRawPrimary
+        : await safeCall(
+            () => api.getJson(`/project-models?filter=${encodeURIComponent(fallbackModelsFilter)}`),
+            []
+          );
+
+      const compactModel = (m) => {
+        if (!m || typeof m !== 'object') return m;
+        const rawFields = Array.isArray(m.fields)
+          ? m.fields
+          : Array.isArray(m.projectModelFields)
+            ? m.projectModelFields
+            : [];
+        const rawRels = Array.isArray(m.relations)
+          ? m.relations
+          : Array.isArray(m.projectModelRelations)
+            ? m.projectModelRelations
+            : [];
+        const rawEndpoints = Array.isArray(m.endpoints) ? m.endpoints : [];
+        return {
+          id: m.id,
+          name: m.name,
+          title: m.title || m.name,
+          dataTableName: m.dataTableName || m.name,
+          ...(m.basePath ? { basePath: m.basePath } : {}),
+          ...(m.description ? { description: m.description } : {}),
+          ...(m.domainName ? { domainName: m.domainName } : {}),
+          ...(m.domainKey ? { domainKey: m.domainKey } : {}),
+          ...(m.isStrict !== undefined ? { isStrict: Boolean(m.isStrict) } : {}),
+          ...(m.titleFieldId ? { titleFieldId: m.titleFieldId } : {}),
+          ...(m.dataSourceId ? { dataSourceId: m.dataSourceId } : {}),
+          ...(m.jsonSchema ? { jsonSchema: m.jsonSchema } : {}),
+          ...(m.dataSchema ? { dataSchema: m.dataSchema } : {}),
+          ...(Array.isArray(m.customDataSchemas) && m.customDataSchemas.length > 0
+            ? { customDataSchemas: m.customDataSchemas }
+            : {}),
+          fields: rawFields.map((f) => ({
+            id: f.id,
+            name: f.name || f.key,
+            key: f.key || f.name,
+            title: f.title,
+            type: f.type,
+            isArray: Boolean(f.isArray),
+            ...(f.isRequired !== undefined ? { isRequired: Boolean(f.isRequired) } : {}),
+            ...(f.defaultValue !== undefined ? { defaultValue: f.defaultValue } : {}),
+            ...(f.enumValues ? { enumValues: f.enumValues } : {}),
+            ...(f.description ? { description: f.description } : {}),
+          })),
+          relations: rawRels.map((r) => ({
+            id: r.id,
+            name: r.name || r.key,
+            type: r.type,
+            ...(r.sourceFieldKey || r.foreignKey ? { sourceFieldKey: r.sourceFieldKey || r.foreignKey } : {}),
+            ...(r.targetFieldKey ? { targetFieldKey: r.targetFieldKey } : {}),
+            ...(r.targetModelName || r.referencedModelId
+              ? { targetModelName: r.targetModelName || r.referencedModelId }
+              : {}),
+            ...(r.description ? { description: r.description } : {}),
+          })),
+          ...(rawEndpoints.length > 0
+            ? {
+                endpoints: rawEndpoints.map((e) => ({
+                  id: e.id,
+                  name: e.name,
+                  method: e.method,
+                  path: e.path,
+                })),
+              }
+            : {}),
+        };
+      };
+
+      const modelsList = Array.isArray(modelsRaw)
+        ? redactSensitiveFields(modelsRaw.map(compactModel))
+        : [];
+      statsOut.modelsCount = modelsList.length;
+
+      const finalModelsMd =
+        typeof aiModelsContextMd === 'string' && aiModelsContextMd.trim().length > 0
+          ? normalizeLf(aiModelsContextMd)
+          : buildProjectModelsContextMarkdownPure(modelsList);
+
+      tracker.writeFileIfChanged(path.join(agentsDir, 'project-data-models.md'), finalModelsMd);
+
+      const dataManagerGuideMd = buildProjectDataManagerGuideMarkdownPure({
+        projectId,
+        workspaceName,
+        models: modelsList,
+      });
+      tracker.writeFileIfChanged(path.join(agentsDir, 'project-data-manager-guide.md'), dataManagerGuideMd);
+
+      const modelsJsonDir = path.join(targetDir, 'models');
+      fs.mkdirSync(modelsJsonDir, { recursive: true });
+      tracker.writeFileIfChanged(
+        path.join(modelsJsonDir, 'project-models.json'),
+        normalizeLf(JSON.stringify(modelsList, null, 2))
+      );
+
+      const activeModelFiles = new Set(['project-models.json']);
+      for (const m of modelsList) {
+        const tableKey = sanitizePathSegment(m.dataTableName || m.name || m.id || 'model', 'model');
+        const fname = `${tableKey}.model.json`;
+        activeModelFiles.add(fname);
+        tracker.writeFileIfChanged(
+          path.join(modelsJsonDir, fname),
+          normalizeLf(JSON.stringify(m, null, 2))
+        );
+      }
+      if (fs.existsSync(modelsJsonDir)) {
+        for (const existingName of fs.readdirSync(modelsJsonDir)) {
+          if (existingName.endsWith('.model.json') && !activeModelFiles.has(existingName)) {
+            tracker.deleteFileIfExists(path.join(modelsJsonDir, existingName));
+          }
+        }
+      }
+
+      const schemasDir = path.join(targetDir, 'schemas');
+      fs.mkdirSync(schemasDir, { recursive: true });
+      tracker.writeFileIfChanged(
+        path.join(schemasDir, 'data-schemas.json'),
+        normalizeLf(JSON.stringify(redactSensitiveFields(Array.isArray(dataSchemasRaw) ? dataSchemasRaw : []), null, 2))
+      );
+
+      tracker.writeFileIfChanged(
+        path.join(agentsDir, 'database-and-ai-config.md'),
+        buildDatabaseAndAiConfigMarkdownPure({
+          projectId,
+          workspaceName,
+          planKey,
+          isProOrAbove,
+          dbIsolation: dbTopology,
+          projectMeta,
+          agentDefinitions: redactSensitiveFields(agentDefsRaw || []),
+        })
+      );
+    }
+  }
+
+  // Domain 2: DataSources & MCP Tools (per-DataSource incremental tool fetch!)
+  let prevDsItems = (prevManifest && prevManifest.dataSourceItems) || {};
+  const dsNeedSync =
+    step === 'datasources' ||
+    (runAll &&
+      (!prevManifest ||
+        !prevDomains.datasourcesHash ||
+        prevDomains.datasourcesHash !== digDomains.datasources?.hash ||
+        !fs.existsSync(path.join(agentsDir, 'workspace-datasources-and-integrations.md')) ||
+        !fs.existsSync(path.join(targetDir, 'mcp/datasources-and-tools.json'))));
+
+  if (runAll || step === 'datasources') {
+    if (!dsNeedSync) {
+      statsOut.skippedDomains.push('datasources');
+    } else {
+      statsOut.updatedDomains.push('datasources');
+      let cachedToolsById = {};
+      const mcpJsonPath = path.join(targetDir, 'mcp/datasources-and-tools.json');
+      if (fs.existsSync(mcpJsonPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8'));
+          if (parsed && parsed.toolsByDataSourceId && typeof parsed.toolsByDataSourceId === 'object') {
+            cachedToolsById = parsed.toolsByDataSourceId;
+          }
+        } catch (_) {}
+      }
+
+      const [dataSourcesRaw, nangoConnsRaw, providersRaw, capDefsRaw, dsSettingsRaw] = await Promise.all([
+        safeCall(() => api.getJson('/data-sources'), []),
+        safeCall(() => api.getJson('/nango/connections'), []),
+        safeCall(() => api.getJson('/integration-providers'), []),
+        safeCall(() => api.getJson('/capability-definitions'), []),
+        safeCall(() => api.getJson('/project-settings'), []),
+      ]);
+
+      const dataSourcesList = Array.isArray(dataSourcesRaw)
+        ? redactSensitiveFields(dataSourcesRaw)
+        : [];
+      statsOut.dataSourcesCount = dataSourcesList.length;
+
+      const toolsByDataSourceId = {};
+      const nextDsItems = {};
+      await runWithConcurrency(dataSourcesList, 5, async (ds) => {
+        if (!ds || !ds.id) return;
+        const dsUpdated = ds.updatedDate ? new Date(ds.updatedDate).toISOString() : '';
+        nextDsItems[ds.id] = dsUpdated;
+        const prevUpdated = prevDsItems[ds.id];
+        if (
+          prevUpdated !== undefined &&
+          prevUpdated === dsUpdated &&
+          dsUpdated !== '' &&
+          cachedToolsById[ds.id]
+        ) {
+          toolsByDataSourceId[ds.id] = cachedToolsById[ds.id];
+          return;
+        }
+        const toolInfo = await safeCall(
+          () => api.getJson(`/data-sources/${encodeURIComponent(ds.id)}/tools`),
+          null
+        );
+        if (toolInfo) {
+          toolsByDataSourceId[ds.id] = redactSensitiveFields(toolInfo);
+        }
+      });
+      prevDsItems = nextDsItems;
+
+      const mcpAutoApproveSettings = (Array.isArray(dsSettingsRaw) ? dsSettingsRaw : [])
+        .filter((s) => s && typeof s.key === 'string' && s.key.startsWith('agentRuntime.mcp.autoApprove'))
+        .map((s) => ({ key: s.key, value: s.value }));
+
+      let dsGuideMd = buildWorkspaceDatasourcesGuideMarkdownPure({
+        projectId,
+        workspaceName,
+        dataSources: dataSourcesList,
+        toolsByDataSourceId,
+        nangoConnections: redactSensitiveFields(nangoConnsRaw || []),
+        integrationProviders: redactSensitiveFields(providersRaw || []),
+        capabilityDefinitions: redactSensitiveFields(capDefsRaw || []),
+      });
+      if (mcpAutoApproveSettings.length > 0) {
+        const policyLines = mcpAutoApproveSettings
+          .map((s) => `- \`${s.key}\`: \`${JSON.stringify(s.value)}\``)
+          .join('\n');
+        dsGuideMd = normalizeLf(`${dsGuideMd}\n---\n\n## 5. Workspace MCP Auto-Approval Policy\n\n${policyLines}\n`);
+      }
+
+      tracker.writeFileIfChanged(
+        path.join(agentsDir, 'workspace-datasources-and-integrations.md'),
+        dsGuideMd
+      );
+
+      fs.mkdirSync(path.join(targetDir, 'mcp'), { recursive: true });
+      tracker.writeFileIfChanged(
+        mcpJsonPath,
+        normalizeLf(JSON.stringify({ dataSources: dataSourcesList, toolsByDataSourceId }, null, 2))
+      );
+    }
+  }
+
+  // Domain 3: Incremental Notebooks & Documents Sync (`_notebooks/`)
+  let nextNotebooksState = prevManifest?.notebooks || null;
+  const notebooksNeedSync =
+    step === 'notebooks' ||
+    (runAll &&
+      (!prevManifest ||
+        !prevDomains.notebooksHash ||
+        prevDomains.notebooksHash !== digDomains.notebooks?.hash ||
+        !fs.existsSync(path.join(targetDir, '_notebooks/INDEX.md'))));
+
+  if (runAll || step === 'notebooks') {
+    if (!notebooksNeedSync) {
+      statsOut.skippedDomains.push('notebooks');
+    } else {
+      statsOut.updatedDomains.push('notebooks');
+      const nbStats = await syncWorkspaceNotebooksDiffToRepo(targetDir, projectId, api, {
+        prevNotebooksState: prevManifest?.notebooks || null,
+        digestNotebooks: digDomains.notebooks || null,
+        diff: tracker,
+      });
+      statsOut.notebooksSpacesCount = nbStats.spacesCount;
+      statsOut.notebooksPagesCount = nbStats.pagesCount + nbStats.legacyDocumentsCount;
+      statsOut.downloadedNotebookPages = nbStats.downloadedPagesCount;
+      statsOut.reusedNotebookPages = nbStats.reusedPagesCount;
+      nextNotebooksState = nbStats.nextNotebooksState;
+    }
+  }
+
+  // Domain 4: Project Settings & Environment Variables (`dev.env`, `stage.env`, `prod.env`, `.agents/project-settings.json`)
+  const envsNeedSync =
+    step === 'envs' ||
+    (runAll &&
+      (!prevManifest ||
+        !prevDomains.settingsAndEnvsHash ||
+        prevDomains.settingsAndEnvsHash !== digDomains.settingsAndEnvs?.hash ||
+        !fs.existsSync(path.join(targetDir, 'dev.env')) ||
+        !fs.existsSync(path.join(agentsDir, 'project-settings.json'))));
+
+  if (runAll || step === 'envs') {
+    if (!envsNeedSync) {
+      statsOut.skippedDomains.push('settingsAndEnvs');
+    } else {
+      statsOut.updatedDomains.push('settingsAndEnvs');
+      const [settingsRaw, envVarsRaw] = await Promise.all([
+        safeCall(() => api.getJson('/project-settings'), []),
+        safeCall(() => api.getJson('/environment-variables'), []),
+      ]);
+
+      const projectSettings = Array.isArray(settingsRaw) ? settingsRaw : [];
+      const environmentVariables = Array.isArray(envVarsRaw) ? envVarsRaw : [];
+      statsOut.projectSettingsCount = projectSettings.length;
+      statsOut.environmentVariablesCount = environmentVariables.length;
+
+      const envFiles = buildWorkspaceEnvFilesPure({
+        projectSettings,
+        environmentVariables,
+      });
+
+      for (const [fileName, content] of Object.entries(envFiles)) {
+        tracker.writeFileIfChanged(path.join(targetDir, fileName), content);
+      }
+
+      const maskedSettings = projectSettings
+        .filter((s) => s && !s.isDeleted && s.key)
+        .map((s) => ({
+          id: s.id,
+          key: s.key,
+          type: s.type || null,
+          value: maskSensitiveEnvValuePure(s.key, s.value, Boolean(s.isSensitive)),
+          isSensitive: Boolean(s.isSensitive),
+        }));
+      tracker.writeFileIfChanged(
+        path.join(agentsDir, 'project-settings.json'),
+        normalizeLf(JSON.stringify(redactSensitiveFields(maskedSettings), null, 2))
+      );
+    }
+  }
+
+  // Domain 5: Workspace Metadata & Templates (`.agents/workspace-metadata.json`, `templates/*.json`)
+  const metadataNeedSync =
+    step === 'metadata' ||
+    (runAll &&
+      (!prevManifest ||
+        !prevDomains.metadataHash ||
+        prevDomains.metadataHash !== digDomains.metadata?.hash ||
+        !fs.existsSync(path.join(agentsDir, 'workspace-metadata.json'))));
+
+  if (runAll || step === 'metadata') {
+    if (!metadataNeedSync) {
+      statsOut.skippedDomains.push('metadata');
+    } else {
+      statsOut.updatedDomains.push('metadata');
+      const [defsRaw, agentDefsRaw, workflowsRaw, sowRaw, msgTemplatesRaw, tplDefsRaw] =
+        await Promise.all([
+          safeCall(() => api.getJson('/definitions'), []),
+          safeCall(() => api.getJson('/agent-definitions'), []),
+          safeCall(() => api.getJson('/workflows'), []),
+          safeCall(() => api.getJson('/scope-of-works'), []),
+          safeCall(() => api.getJson('/message-templates'), []),
+          safeCall(() => api.getJson('/template-definitions'), []),
+        ]);
+
+      const cleanDefs = redactSensitiveFields(Array.isArray(defsRaw) ? defsRaw : []);
+      const cleanAgents = redactSensitiveFields(Array.isArray(agentDefsRaw) ? agentDefsRaw : []);
+      const cleanWorkflows = redactSensitiveFields(Array.isArray(workflowsRaw) ? workflowsRaw : []);
+      const cleanSows = redactSensitiveFields(Array.isArray(sowRaw) ? sowRaw : []);
+
+      const metadataPayload = {
+        projectId,
+        workspaceName,
+        planKey,
+        isProOrAbove,
+        frontendFramework: projectMeta?.frontendFramework || null,
+        backendFramework: projectMeta?.backendFramework || null,
+        structureType: projectMeta?.structureType || null,
+        ragPipelineVersion: projectMeta?.ragPipelineVersion || 'v1',
+        definitions: cleanDefs.map((d) => ({
+          id: d.id,
+          type: d.type,
+          key: d.key,
+          name: d.name,
+        })),
+        agentDefinitions: cleanAgents.map((a) => ({
+          id: a.id,
+          key: a.key,
+          name: a.name,
+          model: a.model || a.defaultModel || null,
+        })),
+        workflows: cleanWorkflows.map((w) => ({
+          id: w.id,
+          key: w.key,
+          name: w.name,
+          status: w.status || null,
+        })),
+        scopeOfWorks: cleanSows.map((s) => ({
+          id: s.id,
+          title: s.title || s.name || null,
+          status: s.status || null,
+        })),
+      };
+      tracker.writeFileIfChanged(
+        path.join(agentsDir, 'workspace-metadata.json'),
+        normalizeLf(JSON.stringify(metadataPayload, null, 2))
+      );
+
+      fs.mkdirSync(path.join(targetDir, 'templates'), { recursive: true });
+      tracker.writeFileIfChanged(
+        path.join(targetDir, 'templates/message-templates.json'),
+        normalizeLf(JSON.stringify(redactSensitiveFields(msgTemplatesRaw || []), null, 2))
+      );
+      tracker.writeFileIfChanged(
+        path.join(targetDir, 'templates/template-definitions.json'),
+        normalizeLf(JSON.stringify(redactSensitiveFields(tplDefsRaw || []), null, 2))
+      );
+    }
+  }
+
+  // Update `AGENTS.md` and `WORKSPACE_CONTEXT.md` deterministically via diff tracker
+  const repoAgentsPath = path.join(targetDir, 'AGENTS.md');
+  const existingAgentsMd = fs.existsSync(repoAgentsPath)
+    ? fs.readFileSync(repoAgentsPath, 'utf8')
+    : '';
+  tracker.writeFileIfChanged(
+    repoAgentsPath,
+    upsertWorkspaceAgentsMarkdownPure(existingAgentsMd, {
+      projectId,
+      workspaceName,
+    })
+  );
+
+  tracker.writeFileIfChanged(
+    path.join(targetDir, 'WORKSPACE_CONTEXT.md'),
+    normalizeLf(
+      [
+        `# Workspace Context Snapshot — ${workspaceName}`,
+        ``,
+        `- **Workspace Name:** ${workspaceName}`,
+        `- **Project ID:** \`${projectId}\``,
+        `- **Package Tier:** \`${planKey}\` (Pro+ Git Sync: \`${isProOrAbove}\`)`,
+        ``,
+        `## Canonical Prepared Context Files`,
+        `- [\`.agents/project-data-models.md\`](./.agents/project-data-models.md) — All Workspace entities, fields, and relations (${statsOut.modelsCount} model(s)).`,
+        `- [\`.agents/project-data-manager-guide.md\`](./.agents/project-data-manager-guide.md) — Complete \`/project-data-manager/{dataTableName}\` CRUD & query guide.`,
+        `- [\`.agents/database-and-ai-config.md\`](./.agents/database-and-ai-config.md) — Database isolation topology (${dbTopology.databaseName}) & AI configuration.`,
+        `- [\`.agents/workspace-datasources-and-integrations.md\`](./.agents/workspace-datasources-and-integrations.md) — Configured DataSources, connected OAuth apps (Jira/Slack/etc.), MCP servers & OpenAPI tools (${statsOut.dataSourcesCount} connector(s)).`,
+        `- [\`.agents/workspace-metadata.json\`](./.agents/workspace-metadata.json) & [\`_notebooks/INDEX.md\`](./_notebooks/INDEX.md) — Workspace metadata and Notebooks (${statsOut.notebooksPagesCount} page(s)).`,
+        `- \`dev.env\`, \`stage.env\`, \`prod.env\` & [\`.agents/project-settings.json\`](./.agents/project-settings.json) — Masked Workspace Project Settings (${statsOut.projectSettingsCount}) + per-environment Variables (${statsOut.environmentVariablesCount}).`,
+      ].join('\n')
+    )
+  );
+
+  // Only update `.agents/sync-manifest.json` when files actually changed or manifest didn't exist yet!
+  if (!prevManifest || tracker.changedCount > 0) {
+    const nextManifest = {
+      version: SYNC_MANIFEST_VERSION,
+      projectId,
+      planKey,
+      isProOrAbove,
+      domains: {
+        modelsHash: digDomains.models?.hash || prevDomains.modelsHash || null,
+        datasourcesHash: digDomains.datasources?.hash || prevDomains.datasourcesHash || null,
+        settingsAndEnvsHash:
+          digDomains.settingsAndEnvs?.hash || prevDomains.settingsAndEnvsHash || null,
+        metadataHash: digDomains.metadata?.hash || prevDomains.metadataHash || null,
+        notebooksHash: digDomains.notebooks?.hash || prevDomains.notebooksHash || null,
+      },
+      dataSourceItems: prevDsItems,
+      notebooks: nextNotebooksState,
+      counts: {
+        modelsCount: statsOut.modelsCount,
+        dataSourcesCount: statsOut.dataSourcesCount,
+        notebooksSpacesCount: statsOut.notebooksSpacesCount,
+        notebooksPagesCount: statsOut.notebooksPagesCount,
+        projectSettingsCount: statsOut.projectSettingsCount,
+        environmentVariablesCount: statsOut.environmentVariablesCount,
+      },
+    };
+    tracker.writeFileIfChanged(
+      manifestPath,
+      normalizeLf(JSON.stringify(nextManifest, null, 2))
+    );
+  }
+
+  return {
+    ...statsOut,
+    diffStats: tracker.summary(),
+    runtimeConnection: dbTopology.connectionString ? dbTopology : null,
+  };
+}
+
+/**
  * Full deterministic pre-task Workspace repository preparation orchestrator.
- *
- * Supports:
- *   - `step`: `'all'` (default) | `'git'` | `'models'` | `'datasources'` | `'notebooks'` | `'envs'`
- *   - `customApiClient`: injectable mock API client for deterministic unit/integration tests
- *   - `parkAfterCommit`: when `true`, parks `repoDir` back onto orphan `idle` after
- *     committing on `targetBranch` and capturing `headSha` (used by parallel orchestrator).
  */
 async function prepareWorkspaceRepository({
   projectId,
@@ -1895,8 +3160,6 @@ async function prepareWorkspaceRepository({
     api = createDefaultApiClient({ backendUrl: creds.backendUrl, projectToken });
   }
 
-  // Fetch Workspace (`key`, `name`) & `GitInfo` first; if no `GitInfo` / repo exists yet,
-  // ensure `GitInfo` + remote repo via `/git-infos/ensure` AND compute expected `${project.key}--${projectId}`!
   let workspaceName =
     (workspaceBootstrap && workspaceBootstrap.workspaceName) || safeId;
   let workspaceKey =
@@ -1905,27 +3168,75 @@ async function prepareWorkspaceRepository({
     (workspaceBootstrap && workspaceBootstrap.remoteRepoName) || null;
   let remoteUrl = null;
   let createdGitInfo = false;
+  let projectMeta = null;
+  let digest = null;
+
+  const hasExplicitBootstrapTier = Boolean(
+    workspaceBootstrap &&
+      (workspaceBootstrap.planKey ||
+        workspaceBootstrap.tier ||
+        workspaceBootstrap.isProOrAbove !== undefined)
+  );
+  let planKey =
+    offline && !hasExplicitBootstrapTier
+      ? 'PRO'
+      : resolveWorkspacePackageLabelPure(null, workspaceBootstrap);
+  let isProOrAbove =
+    offline && !hasExplicitBootstrapTier
+      ? true
+      : isProOrAboveWorkspacePure(null, workspaceBootstrap);
 
   if (api && !offline) {
-    const [projectsRaw, gitInfoRaw] = await Promise.all([
-      safeCall(() => api.getJson('/projects'), []),
-      safeCall(() => api.getJson('/git-infos'), null),
-    ]);
-    const matchedProject = Array.isArray(projectsRaw)
-      ? projectsRaw.find((p) => p && p.id === safeId)
-      : projectsRaw && projectsRaw.id === safeId
-        ? projectsRaw
-        : null;
-    if (matchedProject) {
-      if (matchedProject.name) workspaceName = String(matchedProject.name);
-      if (matchedProject.key) workspaceKey = String(matchedProject.key);
+    digest = await fetchWorkspaceContextDigest(safeId, api, {
+      includeRuntimeConnection: true,
+    });
+    if (digest?.workspaceName) workspaceName = String(digest.workspaceName);
+    if (digest?.workspaceKey) workspaceKey = String(digest.workspaceKey);
+    if (digest?.projectMeta) projectMeta = digest.projectMeta;
+
+    if (!projectMeta) {
+      const projectsRaw = await safeCall(() => api.getJson('/projects'), []);
+      projectMeta = Array.isArray(projectsRaw)
+        ? projectsRaw.find((p) => p && p.id === safeId)
+        : projectsRaw && projectsRaw.id === safeId
+          ? projectsRaw
+          : null;
     }
 
-    let gitInfoObj = Array.isArray(gitInfoRaw) ? gitInfoRaw[0] : gitInfoRaw;
+    if (projectMeta) {
+      if (projectMeta.name) workspaceName = String(projectMeta.name);
+      if (projectMeta.key) workspaceKey = String(projectMeta.key);
+      const hasExplicitPlan = Boolean(
+        projectMeta.planKey ||
+          projectMeta.tier ||
+          workspaceBootstrap?.planKey ||
+          workspaceBootstrap?.tier ||
+          workspaceBootstrap?.isProOrAbove !== undefined
+      );
+      if (hasExplicitPlan) {
+        planKey = resolveWorkspacePackageLabelPure(projectMeta, workspaceBootstrap);
+        isProOrAbove = isProOrAboveWorkspacePure(projectMeta, workspaceBootstrap);
+      } else if (customRemoteRepoCreator) {
+        planKey = 'PRO';
+        isProOrAbove = true;
+      } else if (digest?.tierInfo) {
+        planKey = digest.tierInfo.planKey || planKey;
+        isProOrAbove = Boolean(digest.tierInfo.isProOrAbove);
+      }
+    } else if (digest?.tierInfo) {
+      planKey = digest.tierInfo.planKey || planKey;
+      isProOrAbove = Boolean(digest.tierInfo.isProOrAbove);
+    }
 
-    // If `GitInfo` does not exist yet in Rapider DB, call `POST /git-infos/ensure` to create
-    // `GitInfo` (`${project.key}--${projectId}`) and provision the remote GitHub repository!
-    if ((!gitInfoObj || !gitInfoObj.repoName) && typeof api.postJson === 'function') {
+    let gitInfoObj = null;
+    const gitInfoRaw = await safeCall(() => api.getJson('/git-infos'), null);
+    gitInfoObj = Array.isArray(gitInfoRaw) ? gitInfoRaw[0] : gitInfoRaw;
+    if (!gitInfoObj && digest?.gitInfo?.exists) {
+      gitInfoObj = digest.gitInfo;
+    }
+
+    // Ensure GitInfo ONLY for PRO / ULTRA / ENTERPRISE workspaces — never for FREE or PLUS!
+    if ((!gitInfoObj || !gitInfoObj.repoName) && isProOrAbove && typeof api.postJson === 'function') {
       const ensured = await safeCall(() => api.postJson('/git-infos/ensure', {}), null);
       if (ensured && ensured.repoName) {
         gitInfoObj = ensured;
@@ -1938,28 +3249,30 @@ async function prepareWorkspaceRepository({
       if (gitInfoObj.remoteUrl || gitInfoObj.sshUrl || gitInfoObj.htmlUrl) {
         remoteUrl = gitInfoObj.remoteUrl || gitInfoObj.sshUrl || gitInfoObj.htmlUrl;
       }
-    } else {
-      // Deterministically compute expected repository name `${project.key}--${projectId}`
-      // (or `${slug(project.name)}--${projectId}`) so the repo is ALWAYS created with its expected name!
+    } else if (isProOrAbove) {
       repoName = calculateExpectedWorkspaceRepoName(
-        matchedProject || { key: workspaceKey, name: workspaceName },
+        projectMeta || { key: workspaceKey, name: workspaceName },
         safeId
       );
     }
-  } else if (!repoName) {
+  } else if (!repoName && isProOrAbove) {
     repoName = calculateExpectedWorkspaceRepoName(
       { key: workspaceKey, name: workspaceName },
       safeId
     );
   }
 
-  // Step 1: Resolve physical repo (or create it with `repoName` if missing), switch to task branch (or `main`), and pull latest
+  const hasConfiguredGitRepo = Boolean(repoName || remoteUrl);
+
+  // Step 1: Clone/pull physical repo ONLY when eligible; skip null/empty repos for < PRO!
   const gitPrep = preparePhysicalGitRepo({
     projectId: safeId,
     workspaceName,
     workspaceKey,
     repoName,
     remoteUrl,
+    hasConfiguredGitRepo,
+    isProOrAbove,
     githubOwner:
       explicitGithubOwner ||
       (workspaceBootstrap && workspaceBootstrap.githubOwner) ||
@@ -1972,18 +3285,29 @@ async function prepareWorkspaceRepository({
     customRemoteRepoCreator,
   });
 
-  const repoDir = gitPrep.repoDir;
+  const isGitRepo = !gitPrep.skippedGit && Boolean(gitPrep.repoDir);
+  const contextDir = isGitRepo
+    ? gitPrep.repoDir
+    : path.join(workspacesRoot, '.ephemeral-context', safeId);
+  fs.mkdirSync(contextDir, { recursive: true });
+
   const summary = {
     projectId: safeId,
     workspaceName,
-    repoName: gitPrep.repoName,
-    repoDir,
+    planKey,
+    isProOrAbove,
+    isGitRepo,
+    gitCloneSkipped: Boolean(gitPrep.skippedGit || gitPrep.skippedEmptyClone),
+    skipReason: gitPrep.skipReason || null,
+    repoName: gitPrep.repoName || null,
+    repoDir: gitPrep.repoDir || null,
+    contextDir,
     branch: gitPrep.branch,
-    existedOnDisk: gitPrep.existedOnDisk,
+    existedOnDisk: Boolean(gitPrep.existedOnDisk),
     createdGitInfo,
-    createdLocalRepo: gitPrep.createdLocalRepo,
-    createdRemoteRepo: gitPrep.createdRemoteRepo,
-    pulledFromRemote: gitPrep.pulledFromRemote,
+    createdLocalRepo: Boolean(gitPrep.createdLocalRepo),
+    createdRemoteRepo: Boolean(gitPrep.createdRemoteRepo),
+    pulledFromRemote: Boolean(gitPrep.pulledFromRemote),
     pushedToRemote: false,
     modelsCount: 0,
     dataSourcesCount: 0,
@@ -1991,294 +3315,79 @@ async function prepareWorkspaceRepository({
     notebooksPagesCount: 0,
     projectSettingsCount: 0,
     environmentVariablesCount: 0,
+    downloadedNotebookPages: 0,
+    reusedNotebookPages: 0,
+    updatedDomains: [],
+    skippedDomains: [],
+    diffStats: null,
+    runtimeConnection: null,
     committed: false,
     headSha: null,
   };
 
   if (offline || !api || step === 'git') {
-    summary.headSha = git(repoDir, ['rev-parse', 'HEAD']);
-    if (parkAfterCommit) {
-      git(repoDir, ['checkout', '-f', 'idle']);
-      git(repoDir, ['clean', '-fd']);
+    if (isGitRepo) {
+      summary.headSha = git(gitPrep.repoDir, ['rev-parse', 'HEAD']);
+      if (parkAfterCommit) {
+        git(gitPrep.repoDir, ['checkout', '-f', 'idle']);
+        git(gitPrep.repoDir, ['clean', '-fd']);
+      }
     }
     return summary;
   }
 
-  const agentsDir = path.join(repoDir, '.agents');
-  fs.mkdirSync(agentsDir, { recursive: true });
+  // Steps 2–6: Incremental Diff Sync across all domains
+  const syncRes = await syncWorkspaceContextDiffToRepo({
+    targetDir: contextDir,
+    projectId: safeId,
+    workspaceName,
+    planKey,
+    isProOrAbove,
+    projectMeta,
+    api,
+    digest,
+    step,
+  });
 
-  const runAll = step === 'all';
+  Object.assign(summary, {
+    modelsCount: syncRes.modelsCount,
+    dataSourcesCount: syncRes.dataSourcesCount,
+    notebooksSpacesCount: syncRes.notebooksSpacesCount,
+    notebooksPagesCount: syncRes.notebooksPagesCount,
+    projectSettingsCount: syncRes.projectSettingsCount,
+    environmentVariablesCount: syncRes.environmentVariablesCount,
+    downloadedNotebookPages: syncRes.downloadedNotebookPages,
+    reusedNotebookPages: syncRes.reusedNotebookPages,
+    updatedDomains: syncRes.updatedDomains,
+    skippedDomains: syncRes.skippedDomains,
+    diffStats: syncRes.diffStats,
+    runtimeConnection: syncRes.runtimeConnection,
+  });
 
-  // Step 2 & 3: Project Models Markdown + Project Data Manager Guide + Compact JSON metadata
-  if (runAll || step === 'models') {
-    const modelsFilter = JSON.stringify({
-      fields: {
-        id: true,
-        name: true,
-        title: true,
-        dataTableName: true,
-        basePath: true,
-        description: true,
-        domainName: true,
-        domainKey: true,
-      },
-      include: [
-        { relation: 'fields' },
-        { relation: 'relations' },
-      ],
-    });
-    const fallbackModelsFilter = JSON.stringify({
-      fields: {
-        id: true,
-        name: true,
-        title: true,
-        dataTableName: true,
-        basePath: true,
-        description: true,
-        domainName: true,
-        domainKey: true,
-      },
-    });
-
-    const [aiModelsContextMd, modelsRawPrimary, msgTemplatesRaw, tplDefsRaw] =
-      await Promise.all([
-        safeCall(() => api.getText('/project-models/model-descriptions-for-ai-context'), null),
-        safeCall(
-          () => api.getJson(`/project-models?filter=${encodeURIComponent(modelsFilter)}`),
-          null
-        ),
-        runAll ? safeCall(() => api.getJson('/message-templates'), []) : Promise.resolve([]),
-        runAll ? safeCall(() => api.getJson('/template-definitions'), []) : Promise.resolve([]),
-      ]);
-
-    const modelsRaw = Array.isArray(modelsRawPrimary)
-      ? modelsRawPrimary
-      : await safeCall(
-          () => api.getJson(`/project-models?filter=${encodeURIComponent(fallbackModelsFilter)}`),
-          []
-        );
-
-    const compactModel = (m) => {
-      if (!m || typeof m !== 'object') return m;
-      const rawFields = Array.isArray(m.fields)
-        ? m.fields
-        : Array.isArray(m.projectModelFields)
-          ? m.projectModelFields
-          : [];
-      const rawRels = Array.isArray(m.relations)
-        ? m.relations
-        : Array.isArray(m.projectModelRelations)
-          ? m.projectModelRelations
-          : [];
-      return {
-        id: m.id,
-        name: m.name,
-        title: m.title || m.name,
-        dataTableName: m.dataTableName || m.name,
-        ...(m.basePath ? { basePath: m.basePath } : {}),
-        ...(m.description ? { description: m.description } : {}),
-        ...(m.domainName ? { domainName: m.domainName } : {}),
-        ...(m.domainKey ? { domainKey: m.domainKey } : {}),
-        fields: rawFields.map((f) => ({
-          id: f.id,
-          name: f.name || f.key,
-          key: f.key || f.name,
-          title: f.title,
-          type: f.type,
-          isArray: Boolean(f.isArray),
-          ...(f.description ? { description: f.description } : {}),
-        })),
-        relations: rawRels.map((r) => ({
-          id: r.id,
-          name: r.name || r.key,
-          type: r.type,
-          ...(r.sourceFieldKey || r.foreignKey ? { sourceFieldKey: r.sourceFieldKey || r.foreignKey } : {}),
-          ...(r.targetFieldKey ? { targetFieldKey: r.targetFieldKey } : {}),
-          ...(r.targetModelName || r.referencedModelId
-            ? { targetModelName: r.targetModelName || r.referencedModelId }
-            : {}),
-          ...(r.description ? { description: r.description } : {}),
-        })),
-      };
-    };
-
-    const modelsList = Array.isArray(modelsRaw)
-      ? redactSensitiveFields(modelsRaw.map(compactModel))
-      : [];
-    summary.modelsCount = modelsList.length;
-
-    const finalModelsMd =
-      typeof aiModelsContextMd === 'string' && aiModelsContextMd.trim().length > 0
-        ? normalizeLf(aiModelsContextMd)
-        : buildProjectModelsContextMarkdownPure(modelsList);
-
-    fs.writeFileSync(path.join(agentsDir, 'project-data-models.md'), finalModelsMd, 'utf8');
-
-    const dataManagerGuideMd = buildProjectDataManagerGuideMarkdownPure({
-      projectId: safeId,
-      workspaceName,
-      models: modelsList,
-    });
-    fs.writeFileSync(
-      path.join(agentsDir, 'project-data-manager-guide.md'),
-      dataManagerGuideMd,
-      'utf8'
-    );
-
-    // Maintain compact `models/project-models.json` for ScopedTaskProxy table allowlist + fast lookup
-    const modelsJsonDir = path.join(repoDir, 'models');
-    fs.mkdirSync(modelsJsonDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(modelsJsonDir, 'project-models.json'),
-      normalizeLf(JSON.stringify(modelsList, null, 2)),
-      'utf8'
-    );
-
-    if (runAll) {
-      fs.mkdirSync(path.join(repoDir, 'templates'), { recursive: true });
-      fs.writeFileSync(
-        path.join(repoDir, 'templates/message-templates.json'),
-        normalizeLf(JSON.stringify(redactSensitiveFields(msgTemplatesRaw || []), null, 2)),
-        'utf8'
-      );
-      fs.writeFileSync(
-        path.join(repoDir, 'templates/template-definitions.json'),
-        normalizeLf(JSON.stringify(redactSensitiveFields(tplDefsRaw || []), null, 2)),
-        'utf8'
-      );
-    }
+  if (!isGitRepo) {
+    return summary;
   }
 
-  // Step 4: Workspace DataSources, Connected Integrations (e.g. Jira), MCP & API Guide
-  if (runAll || step === 'datasources') {
-    const [dataSourcesRaw, nangoConnsRaw, providersRaw, capDefsRaw] = await Promise.all([
-      safeCall(() => api.getJson('/data-sources'), []),
-      safeCall(() => api.getJson('/nango/connections'), []),
-      safeCall(() => api.getJson('/integration-providers'), []),
-      safeCall(() => api.getJson('/capability-definitions'), []),
-    ]);
-
-    const dataSourcesList = Array.isArray(dataSourcesRaw)
-      ? redactSensitiveFields(dataSourcesRaw)
-      : [];
-    summary.dataSourcesCount = dataSourcesList.length;
-
-    const toolsByDataSourceId = {};
-    await runWithConcurrency(dataSourcesList, 5, async (ds) => {
-      if (!ds || !ds.id) return;
-      const toolInfo = await safeCall(
-        () => api.getJson(`/data-sources/${encodeURIComponent(ds.id)}/tools`),
-        null
-      );
-      if (toolInfo) {
-        toolsByDataSourceId[ds.id] = redactSensitiveFields(toolInfo);
-      }
-    });
-
-    const dsGuideMd = buildWorkspaceDatasourcesGuideMarkdownPure({
-      projectId: safeId,
-      workspaceName,
-      dataSources: dataSourcesList,
-      toolsByDataSourceId,
-      nangoConnections: redactSensitiveFields(nangoConnsRaw || []),
-      integrationProviders: redactSensitiveFields(providersRaw || []),
-      capabilityDefinitions: redactSensitiveFields(capDefsRaw || []),
-    });
-
-    fs.writeFileSync(
-      path.join(agentsDir, 'workspace-datasources-and-integrations.md'),
-      dsGuideMd,
-      'utf8'
-    );
-
-    fs.mkdirSync(path.join(repoDir, 'mcp'), { recursive: true });
-    fs.writeFileSync(
-      path.join(repoDir, 'mcp/datasources-and-tools.json'),
-      normalizeLf(JSON.stringify({ dataSources: dataSourcesList, toolsByDataSourceId }, null, 2)),
-      'utf8'
-    );
-  }
-
-  // Step 5: Workspace Notebooks Hierarchy (`_notebooks/`)
-  if (runAll || step === 'notebooks') {
-    const nbStats = await syncWorkspaceNotebooksToRepo(repoDir, safeId, api);
-    summary.notebooksSpacesCount = nbStats.spacesCount;
-    summary.notebooksPagesCount = nbStats.pagesCount + nbStats.legacyDocumentsCount;
-  }
-
-  // Step 6: `dev.env`, `stage.env`, `prod.env` from `ProjectSetting` + `EnvironmentVariable`
-  if (runAll || step === 'envs') {
-    const [settingsRaw, envVarsRaw] = await Promise.all([
-      safeCall(() => api.getJson('/project-settings'), []),
-      safeCall(() => api.getJson('/environment-variables'), []),
-    ]);
-
-    const projectSettings = Array.isArray(settingsRaw) ? settingsRaw : [];
-    const environmentVariables = Array.isArray(envVarsRaw) ? envVarsRaw : [];
-    summary.projectSettingsCount = projectSettings.length;
-    summary.environmentVariablesCount = environmentVariables.length;
-
-    const envFiles = buildWorkspaceEnvFilesPure({
-      projectSettings,
-      environmentVariables,
-    });
-
-    for (const [fileName, content] of Object.entries(envFiles)) {
-      fs.writeFileSync(path.join(repoDir, fileName), content, 'utf8');
-    }
-  }
-
-  // Update `<repo root>/AGENTS.md` (and `WORKSPACE_CONTEXT.md` pointer) deterministically
-  const repoAgentsPath = path.join(repoDir, 'AGENTS.md');
-  const existingAgentsMd = fs.existsSync(repoAgentsPath)
-    ? fs.readFileSync(repoAgentsPath, 'utf8')
-    : '';
-  fs.writeFileSync(
-    repoAgentsPath,
-    upsertWorkspaceAgentsMarkdownPure(existingAgentsMd, {
-      projectId: safeId,
-      workspaceName,
-    }),
-    'utf8'
+  // Step 7: Commit diff onto `targetBranch` only when changes exist
+  const commitRes = commitPreparedWorkspaceFiles(
+    gitPrep.repoDir,
+    gitPrep.branch,
+    safeId,
+    syncRes.diffStats
   );
-
-  fs.writeFileSync(
-    path.join(repoDir, 'WORKSPACE_CONTEXT.md'),
-    normalizeLf(
-      [
-        `# Workspace Context Snapshot — ${workspaceName}`,
-        ``,
-        `- **Workspace Name:** ${workspaceName}`,
-        `- **Project ID:** \`${safeId}\``,
-        `- **Repository:** \`${gitPrep.repoName}\` (branch: \`${gitPrep.branch}\`)`,
-        ``,
-        `## Canonical Prepared Context Files`,
-        `- [\`.agents/project-data-models.md\`](./.agents/project-data-models.md) — All Workspace entities, fields, and relations (${summary.modelsCount} model(s)).`,
-        `- [\`.agents/project-data-manager-guide.md\`](./.agents/project-data-manager-guide.md) — Complete \`/project-data-manager/{dataTableName}\` CRUD & query guide.`,
-        `- [\`.agents/workspace-datasources-and-integrations.md\`](./.agents/workspace-datasources-and-integrations.md) — Configured DataSources, connected OAuth apps (Jira/Slack/etc.), MCP servers & OpenAPI tools (${summary.dataSourcesCount} connector(s)).`,
-        `- [\`_notebooks/INDEX.md\`](./_notebooks/INDEX.md) — Hierarchical Workspace Notebooks & Documents (${summary.notebooksPagesCount} page(s)).`,
-        `- \`dev.env\`, \`stage.env\`, \`prod.env\` — Workspace Project Settings (${summary.projectSettingsCount}) + per-environment Variables (${summary.environmentVariablesCount}).`,
-      ].join('\n')
-    ),
-    'utf8'
-  );
-
-  // Step 7: Overwrite & Commit onto `targetBranch` before starting the task
-  const commitRes = commitPreparedWorkspaceFiles(repoDir, gitPrep.branch, safeId);
   summary.committed = commitRes.committed;
   summary.headSha = commitRes.headSha;
 
-  // Step 8: Push `main` / `targetBranch` to `origin` whenever online, `origin` is configured,
-  // and the remote branch is missing or behind `headSha`.
+  // Step 8: Push `main` / `targetBranch` to `origin` whenever online and remote is behind
   if (!offline && gitPrep.hasOrigin && pushPreparedCommit) {
     const gitEnv = buildNonInteractiveGitEnv();
     if (
       gitPrep.branch !== 'main' &&
-      refExists(repoDir, 'refs/heads/main') &&
-      !refExists(repoDir, 'refs/remotes/origin/main')
+      refExists(gitPrep.repoDir, 'refs/heads/main') &&
+      !refExists(gitPrep.repoDir, 'refs/remotes/origin/main')
     ) {
       spawnSync('git', ['push', '-u', 'origin', 'main'], {
-        cwd: repoDir,
+        cwd: gitPrep.repoDir,
         encoding: 'utf8',
         timeout: 60000,
         env: gitEnv,
@@ -2288,15 +3397,15 @@ async function prepareWorkspaceRepository({
 
     const remoteBranchRef = `refs/remotes/origin/${gitPrep.branch}`;
     let remoteSha = null;
-    if (refExists(repoDir, remoteBranchRef)) {
+    if (refExists(gitPrep.repoDir, remoteBranchRef)) {
       try {
-        remoteSha = git(repoDir, ['rev-parse', remoteBranchRef]);
+        remoteSha = git(gitPrep.repoDir, ['rev-parse', remoteBranchRef]);
       } catch (_) {}
     }
 
     if (!remoteSha || remoteSha !== commitRes.headSha) {
       const pushRes = spawnSync('git', ['push', '-u', 'origin', gitPrep.branch], {
-        cwd: repoDir,
+        cwd: gitPrep.repoDir,
         encoding: 'utf8',
         timeout: 60000,
         env: gitEnv,
@@ -2307,8 +3416,8 @@ async function prepareWorkspaceRepository({
   }
 
   if (parkAfterCommit) {
-    git(repoDir, ['checkout', '-f', 'idle']);
-    git(repoDir, ['clean', '-fd']);
+    git(gitPrep.repoDir, ['checkout', '-f', 'idle']);
+    git(gitPrep.repoDir, ['clean', '-fd']);
   }
 
   return summary;
@@ -2360,6 +3469,9 @@ module.exports = {
   MANAGED_AGENTS_BLOCK_START,
   MANAGED_AGENTS_BLOCK_END,
   MANAGED_COMMIT_PATHS,
+  resolveWorkspacePackageLabelPure,
+  isProOrAboveWorkspacePure,
+  maskSensitiveEnvValuePure,
   extractTaskTargetBranch,
   sanitizeGitBranchName,
   calculateExpectedWorkspaceRepoName,
@@ -2368,10 +3480,14 @@ module.exports = {
   buildProjectModelsContextMarkdownPure,
   buildProjectDataManagerGuideMarkdownPure,
   buildWorkspaceDatasourcesGuideMarkdownPure,
+  buildDatabaseAndAiConfigMarkdownPure,
   computeNotebookTreeEntriesPure,
   formatNotebookPageMarkdownPure,
   buildWorkspaceEnvFilesPure,
   upsertWorkspaceAgentsMarkdownPure,
+  fetchWorkspaceContextDigest,
+  syncWorkspaceNotebooksDiffToRepo,
+  syncWorkspaceContextDiffToRepo,
   commitPreparedWorkspaceFiles,
   prepareWorkspaceRepository,
 };

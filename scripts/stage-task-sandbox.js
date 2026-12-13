@@ -409,24 +409,45 @@ async function stageTaskSandbox({
 
   const stagedRepos = [];
 
-  // 2. Materialize `workspace-context/` via `git archive` -> 1-commit ORCH_BASELINE
+  // 2. Materialize `workspace-context/` via `git archive` -> 1-commit ORCH_BASELINE (or read-only copy when no Git repo exists)
   const wsContextMount = path.join(workspaceDir, 'workspace-context');
-  const wsBaseline = materializeCleanBaselineRepo(
-    wsPrep.repoDir,
-    wsPrep.mainSha,
-    wsContextMount,
-    `workspace:${wsPrep.repoName || workItem.projectId}@${wsPrep.branch || 'main'}`
-  );
-  stagedRepos.push({
-    mountRelPath: 'workspace-context',
-    repoKey: wsPrep.repoName || `workspace-${workItem.projectId}`,
-    targetBranch: wsPrep.branch || 'main',
-    hostRepoDir: wsPrep.repoDir,
-    baseSha: wsPrep.mainSha,
-    baselineHead: wsBaseline.baselineHead,
-    readOnlySnapshot: false,
-    discoveredDocs: discoverRepoDocs(wsContextMount, 'workspace-context'),
-  });
+  if (wsPrep.isGitRepo !== false && wsPrep.repoDir) {
+    const wsBaseline = materializeCleanBaselineRepo(
+      wsPrep.repoDir,
+      wsPrep.mainSha,
+      wsContextMount,
+      `workspace:${wsPrep.repoName || workItem.projectId}@${wsPrep.branch || 'main'}`
+    );
+    stagedRepos.push({
+      mountRelPath: 'workspace-context',
+      repoKey: wsPrep.repoName || `workspace-${workItem.projectId}`,
+      targetBranch: wsPrep.branch || 'main',
+      hostRepoDir: wsPrep.repoDir,
+      baseSha: wsPrep.mainSha,
+      baselineHead: wsBaseline.baselineHead,
+      readOnlySnapshot: false,
+      discoveredDocs: discoverRepoDocs(wsContextMount, 'workspace-context'),
+    });
+  } else {
+    const ephemeralSrc = wsPrep.contextDir || wsPrep.repoDir;
+    fs.mkdirSync(wsContextMount, { recursive: true });
+    if (ephemeralSrc && fs.existsSync(ephemeralSrc)) {
+      fs.cpSync(ephemeralSrc, wsContextMount, {
+        recursive: true,
+        filter: (src) => path.basename(src) !== '.git',
+      });
+    }
+    stagedRepos.push({
+      mountRelPath: 'workspace-context',
+      repoKey: `workspace-${workItem.projectId}`,
+      targetBranch: wsPrep.branch || 'main',
+      hostRepoDir: null,
+      baseSha: null,
+      baselineHead: null,
+      readOnlySnapshot: true,
+      discoveredDocs: discoverRepoDocs(wsContextMount, 'workspace-context'),
+    });
+  }
 
   // 3. Resolve & materialize ONLY installed microapp repos for this Workspace
   const installedAppKeys = Array.isArray(workspaceBootstrap.installedAppKeys)
@@ -489,6 +510,7 @@ async function stageTaskSandbox({
       'project-data-models.md',
       'project-data-manager-guide.md',
       'workspace-datasources-and-integrations.md',
+      'database-and-ai-config.md',
     ]) {
       const srcFile = path.join(wsAgentsSrc, mdFile);
       if (fs.existsSync(srcFile)) {
@@ -526,6 +548,32 @@ async function stageTaskSandbox({
     } catch (_) {}
   }
 
+  // Ephemeral runtime DB connection (PRO+ dedicated DBs only) — kept strictly in read-only toolsDir (0600), NEVER in workspaceDir or staging-manifest.json
+  let hasRuntimeDatabaseConnection = false;
+  if (
+    wsPrep.isProOrAbove &&
+    wsPrep.runtimeConnection &&
+    wsPrep.runtimeConnection.hasCustomDatabase &&
+    wsPrep.runtimeConnection.connectionString
+  ) {
+    fs.writeFileSync(
+      path.join(toolsDir, 'workspace-runtime-connection.json'),
+      JSON.stringify(
+        {
+          projectId: workItem.projectId,
+          planKey: wsPrep.planKey || null,
+          hasCustomDatabase: true,
+          connectionString: wsPrep.runtimeConnection.connectionString,
+          fetchedAt: wsPrep.runtimeConnection.fetchedAt || new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    hasRuntimeDatabaseConnection = true;
+  }
+
   const manifest = {
     sandboxId,
     sandboxRoot,
@@ -539,6 +587,10 @@ async function stageTaskSandbox({
     workItemId: workItem.id,
     projectId: workItem.projectId,
     workspaceName,
+    planKey: wsPrep.planKey || null,
+    isProOrAbove: Boolean(wsPrep.isProOrAbove),
+    isGitRepo: wsPrep.isGitRepo !== false,
+    hasRuntimeDatabaseConnection,
     allowedTables,
     stagedAttachments,
     stagedRepos,

@@ -16,6 +16,7 @@ const {
   prepareWorkspaceRepository,
 } = require('../scripts/prepare-workspace-repo');
 const { stageTaskSandbox } = require('../scripts/stage-task-sandbox');
+const { buildSanitizedSandboxEnv } = require('../scripts/sandbox-runner');
 const { ScopedTaskProxyServer } = require('../scripts/scoped-task-proxy');
 
 function git(cwd, args) {
@@ -854,6 +855,412 @@ describe('Workspace Git Repository Pre-Task Preparation Pipeline', () => {
       assert.equal(verifyOut.ok, true);
       assert.equal(verifyOut.hasPrintSupport, true);
       assert.equal(verifyOut.hasSvgChart, true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips Git repo creation and cloning when Workspace is FREE or PLUS (Solo) and Git repo is null or empty', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rapider-ws-free-plus-'));
+    try {
+      const workspacesRoot = path.join(tmpRoot, 'WORKSPACES');
+      const remotesRoot = path.join(tmpRoot, 'remotes');
+      const sandboxesRoot = path.join(tmpRoot, 'SANDBOXES');
+      fs.mkdirSync(workspacesRoot, { recursive: true });
+      fs.mkdirSync(remotesRoot, { recursive: true });
+
+      const emptyBareRemote = path.join(remotesRoot, 'solo-plus--ws-plus-01.git');
+      fs.mkdirSync(emptyBareRemote, { recursive: true });
+      git(emptyBareRemote, ['init', '--bare', '-b', 'main']);
+
+      for (const scenario of [
+        {
+          projectId: 'ws-free-01',
+          planKey: 'FREE',
+          tier: 'free',
+          name: 'Free Starter WS',
+          key: 'free-starter',
+          gitInfo: null,
+        },
+        {
+          projectId: 'ws-plus-01',
+          planKey: 'PLUS',
+          tier: 'paid',
+          name: 'Solo Plus WS',
+          key: 'solo-plus',
+          gitInfo: {
+            projectId: 'ws-plus-01',
+            repoName: 'solo-plus--ws-plus-01',
+            remoteUrl: emptyBareRemote,
+          },
+        },
+      ]) {
+        let ensureCalled = 0;
+        const api = {
+          async getText(endpointPath) {
+            if (endpointPath === '/project-models/model-descriptions-for-ai-context') {
+              return 'Project Data Models Context:\n\nEntity: Task\n';
+            }
+            return '';
+          },
+          async getBuffer() {
+            return Buffer.from('# Doc\n', 'utf8');
+          },
+          async postJson(endpointPath) {
+            if (endpointPath === '/git-infos/ensure') ensureCalled++;
+            return {};
+          },
+          async getJson(endpointPath) {
+            if (endpointPath === '/projects') {
+              return [
+                {
+                  id: scenario.projectId,
+                  name: scenario.name,
+                  key: scenario.key,
+                  planKey: scenario.planKey,
+                  tier: scenario.tier,
+                },
+              ];
+            }
+            if (endpointPath === '/git-infos') {
+              if (!scenario.gitInfo) {
+                const err = new Error('Not found');
+                err.status = 404;
+                throw err;
+              }
+              return scenario.gitInfo;
+            }
+            if (endpointPath.startsWith('/project-models')) {
+              return [{ id: 'm1', name: 'Task', dataTableName: 'tasks' }];
+            }
+            if (endpointPath === '/environment-variables') {
+              return [{ key: 'API_SECRET_KEY', value: 'secret-val', environmentKey: 'DEV' }];
+            }
+            if (endpointPath === '/project-data-manager/database-connection-string') {
+              return { hasCustomDatabase: false, isFreeTier: true, connectionString: '' };
+            }
+            return [];
+          },
+        };
+
+        const res = await prepareWorkspaceRepository({
+          projectId: scenario.projectId,
+          workItem: { id: `task-${scenario.projectId}`, projectId: scenario.projectId },
+          workspaceBootstrap: {
+            workspaceName: scenario.name,
+            workspaceKey: scenario.key,
+            planKey: scenario.planKey,
+            tier: scenario.tier,
+          },
+          workspacesRoot,
+          customApiClient: api,
+        });
+
+        assert.equal(ensureCalled, 0);
+        assert.equal(res.isProOrAbove, false);
+        assert.equal(res.isGitRepo, false);
+        assert.equal(res.gitCloneSkipped, true);
+        assert.equal(res.repoDir, null);
+        assert.ok(res.contextDir);
+        assert.equal(fs.existsSync(path.join(res.contextDir, '.git')), false);
+        assert.equal(fs.existsSync(path.join(res.contextDir, 'models/project-models.json')), true);
+        assert.equal(fs.existsSync(path.join(res.contextDir, '.agents/workspace-metadata.json')), true);
+        assert.equal(fs.existsSync(path.join(res.contextDir, 'dev.env')), true);
+        const devEnvText = fs.readFileSync(path.join(res.contextDir, 'dev.env'), 'utf8');
+        assert.equal(devEnvText.includes('secret-val'), false);
+
+        const staged = await stageTaskSandbox({
+          sandboxId: `sbx-${scenario.projectId}`,
+          sandboxesRoot,
+          workspacesRoot,
+          workItem: {
+            id: `task-${scenario.projectId}`,
+            projectId: scenario.projectId,
+            title: 'Check non-git staging',
+          },
+          workspaceBootstrap: {
+            workspaceName: scenario.name,
+            workspaceKey: scenario.key,
+            planKey: scenario.planKey,
+            tier: scenario.tier,
+          },
+          customApiClient: api,
+        });
+
+        const wsMount = staged.stagedRepos.find((r) => r.mountRelPath === 'workspace-context');
+        assert.ok(wsMount);
+        assert.equal(wsMount.readOnlySnapshot, true);
+        assert.equal(staged.hasRuntimeDatabaseConnection, false);
+        assert.equal(
+          fs.existsSync(path.join(staged.toolsDir, 'workspace-runtime-connection.json')),
+          false
+        );
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('optimizes PRO+ workspace sync via .agents/sync-manifest.json incremental diff, masks env secrets in Git, and isolates live DB connectionString in tools/', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rapider-ws-pro-diff-'));
+    try {
+      const remotesRoot = path.join(tmpRoot, 'remotes');
+      const workspacesRoot = path.join(tmpRoot, 'WORKSPACES');
+      const sandboxesRoot = path.join(tmpRoot, 'SANDBOXES');
+      fs.mkdirSync(remotesRoot, { recursive: true });
+      fs.mkdirSync(workspacesRoot, { recursive: true });
+
+      const bareRemoteDir = path.join(remotesRoot, 'pro-acme--ws-pro-01.git');
+      fs.mkdirSync(bareRemoteDir, { recursive: true });
+      git(bareRemoteDir, ['init', '--bare', '-b', 'main']);
+
+      const seedDir = path.join(tmpRoot, 'seed-pro');
+      git(tmpRoot, ['clone', bareRemoteDir, seedDir]);
+      git(seedDir, ['config', 'user.name', 'Seed']);
+      git(seedDir, ['config', 'user.email', 'seed@rapider.local']);
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# Pro Workspace\n', 'utf8');
+      git(seedDir, ['add', '.']);
+      git(seedDir, ['commit', '-m', 'Initial commit']);
+      git(seedDir, ['push', '-u', 'origin', 'main']);
+
+      let spaceRev = 1;
+      let page2Hash = 'hash-p2-v1';
+      let page2Body = '# Page 2 v1\nInitial content.\n';
+      let toolsCalls = 0;
+      let pageFetchCalls = 0;
+      const mockConnUri = 'mongodb://mock-host:27017/ws_pro_dedicated';
+
+      const buildDigest = () => ({
+        ok: true,
+        projectId: 'ws-pro-01',
+        workspaceName: 'Pro Acme',
+        workspaceKey: 'pro-acme',
+        projectMeta: {
+          id: 'ws-pro-01',
+          name: 'Pro Acme',
+          key: 'pro-acme',
+          planKey: 'PRO',
+          tier: 'paid',
+          aiConfig: { provider: 'openai', model: 'gpt-4o-mini' },
+        },
+        tierInfo: {
+          planKey: 'PRO',
+          tier: 'paid',
+          isProOrAbove: true,
+          hasCustomDatabase: true,
+          isMultiTenant: false,
+        },
+        gitInfo: {
+          exists: true,
+          repoName: 'pro-acme--ws-pro-01',
+          remoteUrl: bareRemoteDir,
+        },
+        runtimeConnection: {
+          hasCustomDatabase: true,
+          connectionString: mockConnUri,
+          fetchedAt: '2026-12-13T12:00:00.000Z',
+        },
+        domains: {
+          models: { hash: 'models-v1', count: 1 },
+          datasources: { hash: 'ds-v1', count: 1 },
+          settingsAndEnvs: { hash: 'envs-v1', count: 2 },
+          metadata: { hash: 'meta-v1', count: 0 },
+          notebooks: {
+            hash: `nb-rev-${spaceRev}-${page2Hash}`,
+            spacesCount: 1,
+            documentsCount: 0,
+            spaces: {
+              runbook: { revision: spaceRev, updatedAt: '2026-12-13T12:00:00.000Z', scope: 'company' },
+            },
+          },
+        },
+      });
+
+      const api = {
+        async getText(endpointPath) {
+          if (endpointPath === '/project-models/model-descriptions-for-ai-context') {
+            return 'Project Data Models Context:\n\nEntity: Invoice\n';
+          }
+          return '';
+        },
+        async getBuffer() {
+          return null;
+        },
+        async getJson(endpointPath) {
+          if (endpointPath.startsWith('/admin/task-orchestrator/workspaces/ws-pro-01/context-digest')) {
+            return buildDigest();
+          }
+          if (endpointPath === '/git-infos') {
+            return {
+              projectId: 'ws-pro-01',
+              repoName: 'pro-acme--ws-pro-01',
+              remoteUrl: bareRemoteDir,
+            };
+          }
+          if (endpointPath === '/projects') {
+            return [buildDigest().projectMeta];
+          }
+          if (endpointPath.startsWith('/project-models')) {
+            return [{ id: 'm-inv', name: 'Invoice', dataTableName: 'invoices' }];
+          }
+          if (endpointPath.startsWith('/project-model-fields')) {
+            return [{ id: 'f-1', projectModelId: 'm-inv', name: 'total', type: 'number' }];
+          }
+          if (endpointPath.startsWith('/data-sources/ds-1/tools')) {
+            toolsCalls++;
+            return { tools: [{ name: 'query_stripe', description: 'Query Stripe' }] };
+          }
+          if (endpointPath.startsWith('/data-sources')) {
+            return [
+              {
+                id: 'ds-1',
+                name: 'Stripe',
+                type: 'mcp',
+                updatedDate: '2026-12-13T10:00:00.000Z',
+              },
+            ];
+          }
+          if (endpointPath === '/environment-variables') {
+            return [
+              { key: 'APP_LOCALE', value: 'en-US', environmentKey: 'DEV' },
+              { key: 'STRIPE_SECRET_KEY', value: 'sk_test_sensitive_value_123456', environmentKey: 'DEV' },
+            ];
+          }
+          if (endpointPath === '/projects/ws-pro-01/knowledge-spaces') {
+            return [
+              {
+                spaceKey: 'runbook',
+                name: 'Runbook',
+                revision: spaceRev,
+                updatedAt: '2026-12-13T12:00:00.000Z',
+              },
+            ];
+          }
+          if (endpointPath === '/projects/ws-pro-01/knowledge-spaces/runbook') {
+            return {
+              key: 'runbook',
+              name: 'Runbook',
+              notebooks: [
+                {
+                  key: 'nb-main',
+                  name: 'Main',
+                  pages: [
+                    { key: 'p1', title: 'Page 1', contentHash: 'hash-p1-v1', order: 1 },
+                    { key: 'p2', title: 'Page 2', contentHash: page2Hash, order: 2 },
+                  ],
+                },
+              ],
+            };
+          }
+          if (endpointPath === '/projects/ws-pro-01/knowledge-spaces/runbook/pages/p1') {
+            pageFetchCalls++;
+            return { body: '# Page 1\nStatic page.\n' };
+          }
+          if (endpointPath === '/projects/ws-pro-01/knowledge-spaces/runbook/pages/p2') {
+            pageFetchCalls++;
+            return { body: page2Body };
+          }
+          return [];
+        },
+      };
+
+      // Run 1: initial sync
+      const run1 = await prepareWorkspaceRepository({
+        projectId: 'ws-pro-01',
+        workItem: { id: 'task-pro-1', projectId: 'ws-pro-01' },
+        workspacesRoot,
+        customApiClient: api,
+        pushPreparedCommit: false,
+      });
+
+      assert.equal(run1.isProOrAbove, true);
+      assert.equal(run1.isGitRepo, true);
+      assert.equal(run1.committed, true);
+      assert.equal(run1.downloadedNotebookPages, 2);
+      assert.equal(toolsCalls, 1);
+      assert.equal(pageFetchCalls, 2);
+      assert.equal(fs.existsSync(path.join(run1.repoDir, '.agents/sync-manifest.json')), true);
+      assert.equal(fs.existsSync(path.join(run1.repoDir, '.agents/database-and-ai-config.md')), true);
+
+      const devEnv = fs.readFileSync(path.join(run1.repoDir, 'dev.env'), 'utf8');
+      assert.equal(devEnv.includes('APP_LOCALE=en-US'), true);
+      assert.equal(devEnv.includes('sk_test_sensitive_value_123456'), false);
+      assert.equal(devEnv.includes('STRIPE_SECRET_KEY=*****'), true);
+
+      const dbAiMd = fs.readFileSync(path.join(run1.repoDir, '.agents/database-and-ai-config.md'), 'utf8');
+      assert.equal(dbAiMd.includes(mockConnUri), false);
+
+      // Run 2: unchanged digest -> 0 commits, 0 tool calls, 0 S3 notebook downloads
+      const run2 = await prepareWorkspaceRepository({
+        projectId: 'ws-pro-01',
+        workItem: { id: 'task-pro-2', projectId: 'ws-pro-01' },
+        workspacesRoot,
+        customApiClient: api,
+        pushPreparedCommit: false,
+      });
+
+      assert.equal(run2.committed, false);
+      assert.equal(run2.headSha, run1.headSha);
+      assert.equal(toolsCalls, 1);
+      assert.equal(pageFetchCalls, 2);
+      assert.ok(run2.skippedDomains.includes('models'));
+      assert.ok(run2.skippedDomains.includes('datasources'));
+      assert.ok(run2.skippedDomains.includes('notebooks'));
+      assert.ok(run2.skippedDomains.includes('settingsAndEnvs'));
+      assert.ok(run2.skippedDomains.includes('metadata'));
+
+      // Run 3: only 1 notebook page changes -> downloads ONLY 1 page, skips unchanged domains
+      spaceRev = 2;
+      page2Hash = 'hash-p2-v2';
+      page2Body = '# Page 2 v2\nUpdated content.\n';
+
+      const run3 = await prepareWorkspaceRepository({
+        projectId: 'ws-pro-01',
+        workItem: { id: 'task-pro-3', projectId: 'ws-pro-01' },
+        workspacesRoot,
+        customApiClient: api,
+        pushPreparedCommit: false,
+      });
+
+      assert.equal(run3.committed, true);
+      assert.notEqual(run3.headSha, run1.headSha);
+      assert.equal(run3.downloadedNotebookPages, 1);
+      assert.equal(run3.reusedNotebookPages, 1);
+      assert.equal(pageFetchCalls, 3);
+      assert.equal(toolsCalls, 1);
+      assert.ok(run3.skippedDomains.includes('models'));
+      assert.ok(run3.skippedDomains.includes('datasources'));
+
+      // Stage sandbox & verify isolated runtime DB connection injection
+      const staged = await stageTaskSandbox({
+        sandboxId: 'sbx-pro-01',
+        sandboxesRoot,
+        workspacesRoot,
+        workItem: { id: 'task-pro-3', projectId: 'ws-pro-01', title: 'Pro DB task' },
+        customApiClient: api,
+      });
+
+      assert.equal(staged.hasRuntimeDatabaseConnection, true);
+      const runtimeConnPath = path.join(staged.toolsDir, 'workspace-runtime-connection.json');
+      assert.equal(fs.existsSync(runtimeConnPath), true);
+      const parsedConn = JSON.parse(fs.readFileSync(runtimeConnPath, 'utf8'));
+      assert.equal(parsedConn.connectionString, mockConnUri);
+
+      const stagingManifestRaw = fs.readFileSync(
+        path.join(staged.sandboxRoot, 'staging-manifest.json'),
+        'utf8'
+      );
+      assert.equal(stagingManifestRaw.includes(mockConnUri), false);
+
+      const sandboxEnv = buildSanitizedSandboxEnv({
+        homeDir: staged.homeDir,
+        tmpDir: staged.tmpDir,
+        toolsDir: staged.toolsDir,
+        proxyUrl: 'http://127.0.0.1:0',
+        taskNonce: 'nonce-1',
+      });
+      assert.equal(sandboxEnv.WORKSPACE_RUNTIME_CONNECTION_FILE, runtimeConnPath);
+      assert.equal(sandboxEnv.WORKSPACE_DATABASE_CONNECTION_STRING, mockConnUri);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -181,7 +181,9 @@ function parkAllWorkspaceRepos(options = {}) {
   const workspacesRoot = options.workspacesRoot || DEFAULT_WORKSPACES_ROOT;
   if (!fs.existsSync(workspacesRoot)) return [];
 
-  const entries = fs.readdirSync(workspacesRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const entries = fs
+    .readdirSync(workspacesRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith('.'));
   const results = [];
   for (const dir of entries) {
     try {
@@ -382,6 +384,7 @@ async function activateWorkspaceRepo(projectId, options = {}) {
     .filter(
       (d) =>
         d.isDirectory() &&
+        !d.name.startsWith('.') &&
         d.name !== safeId &&
         !d.name.endsWith(`--${safeId}`)
     );
@@ -421,7 +424,7 @@ function getWorkspaceReposStatus(options = {}) {
 
   return fs
     .readdirSync(workspacesRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+    .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
     .map((d) => {
       const repoDir = path.join(workspacesRoot, d.name);
       const branch = fs.existsSync(path.join(repoDir, '.git')) ? getCurrentBranch(repoDir) : 'uninitialized';
@@ -488,12 +491,18 @@ async function prepareWorkspaceSnapshotCommit(projectId, options = {}) {
 
       return {
         projectId: safeId,
-        repoName: prepSummary.repoName,
-        repoDir: prepSummary.repoDir,
-        branch: prepSummary.branch,
-        mainSha: prepSummary.headSha,
-        headSha: prepSummary.headSha,
-        parkedBranch: 'idle',
+        isGitRepo: prepSummary.isGitRepo !== false,
+        isProOrAbove: Boolean(prepSummary.isProOrAbove),
+        planKey: prepSummary.planKey || null,
+        gitCloneSkipped: Boolean(prepSummary.gitCloneSkipped),
+        contextDir: prepSummary.contextDir || prepSummary.repoDir,
+        repoName: prepSummary.repoName || null,
+        repoDir: prepSummary.isGitRepo === false ? null : prepSummary.repoDir,
+        branch: prepSummary.branch || null,
+        mainSha: prepSummary.headSha || null,
+        headSha: prepSummary.headSha || null,
+        parkedBranch: prepSummary.isGitRepo === false ? null : 'idle',
+        runtimeConnection: prepSummary.runtimeConnection || null,
         syncSummary: prepSummary,
       };
     } catch (err) {
@@ -511,12 +520,18 @@ async function prepareWorkspaceSnapshotCommit(projectId, options = {}) {
 
       return {
         projectId: safeId,
-        repoName: fallbackSummary.repoName,
-        repoDir: fallbackSummary.repoDir,
-        branch: fallbackSummary.branch,
-        mainSha: fallbackSummary.headSha,
-        headSha: fallbackSummary.headSha,
-        parkedBranch: 'idle',
+        isGitRepo: fallbackSummary.isGitRepo !== false,
+        isProOrAbove: Boolean(fallbackSummary.isProOrAbove),
+        planKey: fallbackSummary.planKey || null,
+        gitCloneSkipped: Boolean(fallbackSummary.gitCloneSkipped),
+        contextDir: fallbackSummary.contextDir || fallbackSummary.repoDir,
+        repoName: fallbackSummary.repoName || null,
+        repoDir: fallbackSummary.isGitRepo === false ? null : fallbackSummary.repoDir,
+        branch: fallbackSummary.branch || null,
+        mainSha: fallbackSummary.headSha || null,
+        headSha: fallbackSummary.headSha || null,
+        parkedBranch: fallbackSummary.isGitRepo === false ? null : 'idle',
+        runtimeConnection: fallbackSummary.runtimeConnection || null,
         syncSummary: { ...fallbackSummary, warning: err.message },
       };
     }

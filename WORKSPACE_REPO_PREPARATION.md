@@ -108,3 +108,30 @@ node ../tools/rapider-task-cli.js list-datasource-tools --datasource="<dataSourc
 node ../tools/rapider-task-cli.js run-datasource-tool --datasource="<dataSourceId>" --tool="<toolName>" --input='{"jql":"project = ENG"}'
 ```
 
+---
+
+## 5. Tier Gating (`PRO+` vs `FREE`/`PLUS`) & Null/Empty Clone Skipping
+
+- **Client Git Repository Gating (`PRO`, `ULTRA`, `ENTERPRISE` only):**
+  - `POST /git-infos/ensure`, `workerClaimTasks` auto-provisioning, and `prepareWorkspaceRepository` only create or pre-populate GitHub/local Git repositories for `PRO`, `ULTRA`, `ENTERPRISE` (and `BUSINESS` / paid non-Plus) workspaces.
+  - `FREE` and `PLUS` (Solo) workspaces never auto-create `GitInfo`, remote GitHub repos, or local `.git` repositories.
+- **Null / Empty Remote Clone Skipping:**
+  - When a workspace has no `GitInfo` (`null`/404) or its remote repository is empty (0 commits) and the workspace is `< PRO` (or has no configured repo), `git clone` is skipped cleanly (`isGitRepo: false`, `gitCloneSkipped: true`).
+  - Context files are materialized into non-Git `WORKSPACES/.ephemeral-context/<projectId>` and mounted into the sandbox as a read-only snapshot (`readOnlySnapshot: true`), while dot-directories like `.ephemeral-context` are ignored by `parkAllWorkspaceRepos`, `activateWorkspaceRepo`, and `getWorkspaceReposStatus`.
+
+---
+
+## 6. Incremental Diff-Sync (`.agents/sync-manifest.json`) & Secret / DB Connection Isolation
+
+- **Server Digest Endpoint & Manifest:**
+  - `prepareWorkspaceRepository` queries `GET /admin/task-orchestrator/workspaces/{projectId}/context-digest?includeRuntimeConnection=true` and compares each domain hash (`models`, `datasources`, `notebooks`, `settingsAndEnvs`, `metadata`) against `.agents/sync-manifest.json` (`version: 1`).
+  - **Unchanged domains** are skipped with zero extra API calls.
+  - **DataSources & MCP tools:** `/data-sources/{id}/tools` is skipped when a DataSource's `updatedDate`/`updatedAt` matches `.agents/sync-manifest.json`.
+  - **Notebooks & Documents:** Knowledge spaces check `space.revision` and per-page `contentHash`/`pageRevision`; legacy documents check `updatedDate`, skipping S3 downloads for unchanged pages/documents and removing deleted paths from disk.
+  - **File-level SHA-256 diff tracking:** Only changed/added/deleted managed files are written and committed (`chore(workspace-sync): apply context diff (+A ~M -D)`). If nothing changed, `committed: false` (`0` commits).
+- **Secret Masking & Runtime DB Connection Isolation:**
+  - Sensitive keys in `dev.env`, `stage.env`, `prod.env`, and `.agents/project-settings.json` are masked (`*****`) before staging/committing to Git.
+  - `.agents/database-and-ai-config.md` documents database topology and `aiConfig` without writing raw credentials.
+  - For `PRO+` workspaces with dedicated databases, the live `connectionString` from `GET /project-data-manager/database-connection-string` (or digest `runtimeConnection`) is **never** written into the Git repo or `staging-manifest.json`. Instead, `stageTaskSandbox` writes it with `0600` permissions to read-only `<sandbox>/tools/workspace-runtime-connection.json`, and `sandbox-runner.js` injects `WORKSPACE_RUNTIME_CONNECTION_FILE` and `WORKSPACE_DATABASE_CONNECTION_STRING` into the sanitized sandbox process environment.
+
+

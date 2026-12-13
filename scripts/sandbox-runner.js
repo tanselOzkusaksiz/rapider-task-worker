@@ -247,7 +247,15 @@ function buildLinuxBwrapArgs({ sandboxRoot, workspaceDir, toolsDir, outputDir, h
 /**
  * Builds the stripped environment passed into the sandboxed child process.
  */
-function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraPathDirs = [], preserveHostHome = false }) {
+function buildSanitizedSandboxEnv({
+  homeDir,
+  tmpDir,
+  toolsDir = null,
+  proxyUrl,
+  taskNonce,
+  extraPathDirs = [],
+  preserveHostHome = false,
+}) {
   const hostGeminiBin = path.join(os.homedir(), '.gemini', 'bin');
   const pathParts = [
     ...extraPathDirs.filter(Boolean),
@@ -288,6 +296,20 @@ function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraP
   // Preserve Antigravity CLI binary lookup if custom AGY_BIN_DIR is set, without leaking secrets
   if (process.env.AGY_BIN_DIR) {
     env.PATH = `${process.env.AGY_BIN_DIR}:${env.PATH}`;
+  }
+
+  // Inject ephemeral PRO+ dedicated runtime DB connection from read-only toolsDir (never stored in Git)
+  if (toolsDir) {
+    const connPath = path.join(toolsDir, 'workspace-runtime-connection.json');
+    if (fs.existsSync(connPath)) {
+      env.WORKSPACE_RUNTIME_CONNECTION_FILE = connPath;
+      try {
+        const parsedConn = JSON.parse(fs.readFileSync(connPath, 'utf8'));
+        if (parsedConn && typeof parsedConn.connectionString === 'string' && parsedConn.connectionString.trim()) {
+          env.WORKSPACE_DATABASE_CONNECTION_STRING = parsedConn.connectionString.trim();
+        }
+      } catch (_) {}
+    }
   }
   return env;
 }
@@ -479,6 +501,7 @@ function runInOsSandbox({
     const env = buildSanitizedSandboxEnv({
       homeDir,
       tmpDir,
+      toolsDir,
       proxyUrl,
       taskNonce,
       preserveHostHome: jailMechanism === 'darwin-sandbox-exec',
