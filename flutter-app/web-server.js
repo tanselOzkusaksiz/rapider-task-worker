@@ -34,12 +34,19 @@ const MIME_TYPES = {
 };
 
 function resolveBackendBaseUrl() {
-  const creds = loadCredentials();
+  let creds = {};
+  try {
+    creds = loadCredentials();
+  } catch (_) {
+    creds = {};
+  }
   return (
+    process.env.RAPIDER_SERVER_URL ||
+    process.env.RAPIDER_API_URL ||
     process.env.RAPIDER_BACKEND_URL ||
     process.env.BACKEND_URL ||
     creds.backendUrl ||
-    'http://localhost:8081'
+    'https://dev.api.rappider.com'
   ).replace(/\/+$/, '');
 }
 
