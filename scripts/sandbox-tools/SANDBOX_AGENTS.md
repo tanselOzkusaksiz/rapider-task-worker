@@ -52,6 +52,13 @@ node ../tools/rapider-task-cli.js list-datasources
 node ../tools/rapider-task-cli.js list-datasource-tools --datasource="<dataSourceId>"
 node ../tools/rapider-task-cli.js run-datasource-tool --datasource="<dataSourceId>" --tool="<toolName>" --input='{"jql":"project = ENG"}'
 
+# Full Single-Workspace API Access (files, notebooks, workflows, models, schemas, apps, work-items)
+node ../tools/rapider-task-cli.js list-files
+node ../tools/rapider-task-cli.js list-notebooks
+node ../tools/rapider-task-cli.js list-workflows
+node ../tools/rapider-task-cli.js workspace-api --method=GET --path=/project-models
+node ../tools/rapider-task-cli.js workspace-api --method=POST --path=/workflows/<id>/execute --file=../output/payload.json
+
 # Compile-check & save Handlebars templates
 node ../tools/rapider-task-cli.js verify-handlebars --template=../output/deliverables/template.hbs --data=../output/sample.json
 node ../tools/rapider-task-cli.js save-message-template --key=<slug> --subject="Subject" --file=../output/deliverables/template.hbs

@@ -471,6 +471,7 @@ async function main() {
             '--disable-gpu',
             '--no-sandbox',
             '--no-pdf-header-footer',
+            `--user-data-dir=${path.join(process.env.TMPDIR || require('os').tmpdir(), 'chrome-pdf-profile-' + process.pid)}`,
             `--print-to-pdf=${absOut}`,
             `file://${tmpHtml}`,
           ],
@@ -531,17 +532,44 @@ async function main() {
     return;
   }
 
+  if (cmd === 'list-files') {
+    const resp = await callProxy('/task-proxy/workspace-api', {
+      method: 'POST',
+      body: { method: 'GET', path: '/project-files' },
+    });
+    console.log(JSON.stringify(resp, null, 2));
+    return;
+  }
+
+  if (cmd === 'list-notebooks') {
+    const resp = await callProxy('/task-proxy/workspace-api', {
+      method: 'POST',
+      body: { method: 'GET', path: '/notebooks' },
+    });
+    console.log(JSON.stringify(resp, null, 2));
+    return;
+  }
+
+  if (cmd === 'list-workflows') {
+    const resp = await callProxy('/task-proxy/workspace-api', {
+      method: 'POST',
+      body: { method: 'GET', path: '/workflows' },
+    });
+    console.log(JSON.stringify(resp, null, 2));
+    return;
+  }
+
   if (cmd === 'workspace-api') {
     const method = getArg(args, 'method', 'GET');
     const apiPath = getArg(args, 'path');
-    const rawBody = getArg(args, 'body');
+    const bodyPayload = readJsonArgOrFile(args, 'body', 'file', undefined);
     if (!apiPath) throw new Error('--path=/project-data-manager/... is required.');
     const resp = await callProxy('/task-proxy/workspace-api', {
       method: 'POST',
       body: {
         method,
         path: apiPath,
-        ...(rawBody ? { body: JSON.parse(rawBody) } : {}),
+        ...(bodyPayload !== undefined ? { body: bodyPayload } : {}),
       },
     });
     console.log(JSON.stringify(resp, null, 2));

@@ -29,10 +29,22 @@ const { compileAndVerifyHandlebarsPure } = require('./workspace-tools-cli');
 const ALLOWED_WORKSPACE_PREFIXES = [
   '/project-data-manager/',
   '/project-models',
+  '/project-model-fields',
+  '/project-model-relations',
   '/data-schemas',
   '/message-templates',
   '/template-definitions',
   '/definitions',
+  '/project-files',
+  '/project-folders',
+  '/file-management/',
+  '/project-documents',
+  '/notebooks',
+  '/workflows',
+  '/workflow-executions',
+  '/applications',
+  '/work-items',
+  '/work-item-events',
 ];
 
 const BLOCKED_PATH_SEGMENTS = [
@@ -524,6 +536,18 @@ class ScopedTaskProxyServer {
           method: targetMethod,
           ...(body.body !== undefined ? { body: JSON.stringify(body.body) } : {}),
         });
+        if (
+          upstream.ok &&
+          targetMethod === 'POST' &&
+          /^\/project-models\/?$/i.test(targetPath.split('?')[0]) &&
+          lease.allowedTables
+        ) {
+          const newTable =
+            upstream.data?.dataTableName || body.body?.dataTableName;
+          if (newTable && typeof newTable === 'string') {
+            lease.allowedTables.add(newTable.trim());
+          }
+        }
         return sendJson(res, upstream.status, upstream.data);
       }
 

@@ -20,23 +20,21 @@ Standalone, zero-external-dependency Admin Web UI and reverse API proxy for moni
    - **Poll Interval & Sandbox Retention**: Tune `pollIntervalSeconds` (`2..300s`) and `sandboxRetentionCount` (`0..100`) live.
    - **Active Workers Heartbeat Bar**: Inspect live worker hostnames, PIDs, OS (`darwin` / `linux`), active task slots, observed model, and last heartbeat timestamps.
 
-3. **Tab 1 — Active & Upcoming Queue (`Running` + `Next 20`)**
-   - **Currently In-Progress Tasks**: Live elapsed runtime, Workspace name, active model badge (`resolvedModel`), worker ID/PID, mounted repos, **inline verbatim User Request + Task Context preview**, **Context** inspector button, **Logs** button, and one-click **Kill** (`kill_task` signal).
+3. **Tab 1 — Active, Drafts & Upcoming Queue (`Running` + `Drafts/Stopped` + `Next 20`)**
+   - **Workspace Scope Toggle (`My Workspaces` / `All Workspaces`) + Workspace Filter**: Defaults to `My Workspaces` (`PersonProject` memberships) with a 1-click switch to `All Workspaces`.
+   - **Currently In-Progress Tasks**: Live elapsed runtime, Workspace name, active model badge (`resolvedModel`), attempt badge (`Attempt #N`), worker ID/PID, mounted repos, **1-minute AI Progress Update banner** (`ACTIVE` / `IDLE` / `⚠️ POSSIBLY STUCK`), **Context** / **Logs** buttons, **Stop** (`action: 'stop'`), and **Kill** (`kill_task` signal).
+   - **Draft & Stopped Tasks**: Tasks saved as Draft (`startImmediately: false`) or Stopped mid-run, with 1-click **Start**, **Start #1**, and **Cancel** buttons.
    - **Next 20 Queued Tasks**: Ordered deterministically by `(queueOrder ASC, createdDate ASC)`, displaying title, verbatim `User asked` prompt, stripped Markdown description preview, and an **inline per-task Model dropdown** (`PATCH /admin/task-orchestrator/tasks/{id}/model`) to pin a specific model or leave on `Default`.
    - **Queue Ordering Controls**:
      - **Drag-and-Drop Row Reordering** + `▲` / `▼` step buttons (`PATCH /admin/task-orchestrator/queue/reorder`).
      - **Pin to Top** (`#1`) — sets `queueOrder = min(queueOrder) - 1000`.
-     - **+ New Task Modal** (`POST /admin/task-orchestrator/queue/tasks`) — select any Workspace (`Project`), optionally choose a task-specific **Task Model** (or `Use Default`), specify title, Markdown prompt/instructions, and immediately enqueue at the top (`pinToTop: true`) or bottom of the queue.
+     - **+ New Task Modal** (`POST /admin/task-orchestrator/queue/tasks`) — select any Workspace (`Project`), optionally choose a task-specific **Task Model**, priority, required worker labels, **Start Immediately** vs **Save as Draft**, and `pinToTop`.
 
-4. **Tab 2 — Execution History (`Last 20`) & Slide-Over Task Inspector Drawer**
-   - **Last 20 Past Executions**: Displays `completed` / `resolved`, `failed`, `killed`, `rejected`, `cancelled`, and `pending` runs with verbatim user prompt, outcome preview, durations, harvested branch names, and deliverable file counts.
-   - **Re-queue #1**: Re-run any failed/killed/completed task at the front of the queue with one click (`POST /admin/task-orchestrator/tasks/{id}/control`).
-   - **Slide-Over Task Inspector & Private S3 Log Drawer**: Clicking any task title or **Context** button opens directly to **`Request & Context`**, alongside private DigitalOcean Spaces log tabs fetched via `s3-file.service.ts` (`isPublic = false`, with offline `_offline-spaces` fallback):
-     - **`Request & Context`**: Metadata strip, verbatim **Original User Request** callout, synthesized summary/prior step context, rendered GFM Markdown `bodyMarkdown` (headings, blockquotes, lists, tables, code), execution outcome, and attached deliverables.
-     - **`.log`**: Raw `stdout` / `stderr` execution output.
-     - **`.jsonl`**: Structured `agy --output-format stream-json` trajectory stream.
-     - **`.patch`**: Harvested multi-repo git diff patches (`git format-patch`).
-     - **`Live Tail`**: Real-time rolling MongoDB `logTail`.
+4. **Tab 2 — Execution History (`Last 20`), Tab 3 — Worker Fleet & Slide-Over Task Inspector Drawer**
+   - **Last 20 Past Executions**: Displays `completed` / `resolved`, `failed`, `killed`, `stopped`, `lost`, `rejected`, `cancelled`, and `pending` runs with verbatim user prompt, outcome preview, durations, harvested branch names, and deliverable file counts.
+   - **Worker Fleet Tab**: Displays connected Mac & Linux worker nodes, capability labels, active slots, heartbeats, and per-worker **Drain / Resume** toggle.
+   - **Re-queue #1**: Re-run any failed/killed/stopped/lost/completed task at the front of the queue with one click (`POST /admin/task-orchestrator/tasks/{id}/control`).
+   - **Slide-Over Task Inspector & Private S3 Log Drawer**: Clicking any task title or **Context** button opens **`Context`**, alongside **`AI History (1m)`** (minute-by-minute progress cards), **`Artifacts`** (deliverable inline preview + download), an **Attempt Selector** (`Attempt #1..#N`), and private DigitalOcean Spaces log tabs (`.log`, `.jsonl`, `.patch`, `Live Tail`).
 
 5. **100% Offline-Ready Assets**
    - Bundles Tailwind CSS (`public/vendor/tailwindcss/tailwind.js`) and FontAwesome (`public/vendor/fontawesome/`) locally so the UI works seamlessly on air-gapped networks or without internet access.

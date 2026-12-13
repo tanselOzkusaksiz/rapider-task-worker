@@ -39,8 +39,11 @@
     token: sessionStorage.getItem(SESSION_TOKEN_KEY) || '',
     adminProfile: null,
     activeTab: 'queue',
+    workspaceScope: 'mine',
+    selectedProjectId: '',
     overview: null,
     history: [],
+    workers: [],
     queueSearch: '',
     historySearch: '',
     draggingWorkItemId: null,
@@ -50,6 +53,8 @@
       workItemId: null,
       title: '',
       type: 'details',
+      selectedRunId: null,
+      detailData: null,
     },
   };
 
@@ -151,6 +156,10 @@
       harvesting: 'bg-blue-100 text-blue-800 border-blue-200',
       queued: 'bg-indigo-50 text-indigo-800 border-indigo-200',
       open: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+      draft: 'bg-slate-100 text-slate-700 border-slate-300',
+      on_hold: 'bg-slate-100 text-slate-700 border-slate-300',
+      stopped: 'bg-amber-50 text-amber-800 border-amber-200',
+      lost: 'bg-rose-100 text-rose-800 border-rose-300',
       resolved: 'bg-emerald-100 text-emerald-800 border-emerald-200',
       completed: 'bg-emerald-100 text-emerald-800 border-emerald-200',
       pending: 'bg-amber-100 text-amber-800 border-amber-200',
@@ -692,21 +701,41 @@
   async function refreshAllData(opts = {}) {
     if (!state.token) return;
     try {
-      const [overview, historyRes] = await Promise.all([
-        apiFetch('/admin/task-orchestrator/overview?queueLimit=20'),
-        apiFetch('/admin/task-orchestrator/history?limit=20'),
+      const qs = new URLSearchParams({
+        workspaceScope: state.workspaceScope || 'mine',
+      });
+      if (state.selectedProjectId) {
+        qs.set('projectId', state.selectedProjectId);
+      }
+
+      const [overview, historyRes, workersRes] = await Promise.all([
+        apiFetch(`/admin/task-orchestrator/overview?queueLimit=20&${qs.toString()}`),
+        apiFetch(`/admin/task-orchestrator/history?limit=20&${qs.toString()}`),
+        state.activeTab === 'workers'
+          ? apiFetch('/admin/task-orchestrator/workers').catch(() => null)
+          : Promise.resolve(null),
       ]);
       state.overview = overview;
       state.history = Array.isArray(historyRes.history) ? historyRes.history : [];
+      if (workersRes && Array.isArray(workersRes.workers)) {
+        state.workers = workersRes.workers;
+      } else if (Array.isArray(overview?.state?.workers)) {
+        state.workers = overview.state.workers;
+      }
 
       renderHeaderAndWorkers();
       renderActiveTasks();
       renderQueueTable(opts);
+      renderDraftTasks();
       renderHistoryTable();
+      if (state.activeTab === 'workers') {
+        renderWorkerFleet();
+      }
+      populateWorkspaceFilterDropdown();
       populateWorkspaceDropdown();
 
-      if (state.logViewer.open && state.logViewer.type === 'details') {
-        renderDrawerTaskDetails(opts);
+      if (state.logViewer.open && (state.logViewer.type === 'details' || state.logViewer.type === 'aiHistory')) {
+        await fetchAndSyncDrawerTaskDetails(opts);
       }
 
       document.getElementById('lastSyncedLabel').textContent =
@@ -833,15 +862,24 @@
           const activeModelId = run.resolvedModel || t.preferredModel || getCurrentDefaultModel();
           const activeModelLabel = formatModelLabel(activeModelId);
           const hasOverride = Boolean(t.preferredModel);
+          const aiHistory = Array.isArray(run.aiHistory) && run.aiHistory.length > 0
+            ? run.aiHistory
+            : Array.isArray(t.aiHistory)
+              ? t.aiHistory
+              : [];
+          const latestAiTick = aiHistory.length > 0 ? aiHistory[aiHistory.length - 1] : null;
+          const isStuck = Boolean(run.isStuckSuspected || latestAiTick?.activityState === 'possibly_stuck');
 
           return `<div
             data-task-card-id="${escapeHtml(t.id)}"
-            class="rounded-xl border border-blue-200 bg-blue-50/20 p-4 flex flex-col gap-3 min-w-0 ${isSelected ? 'task-card-selected' : ''}"
+            class="rounded-xl border ${isStuck ? 'border-amber-300 bg-amber-50/30' : 'border-blue-200 bg-blue-50/20'} p-4 flex flex-col gap-3 min-w-0 ${isSelected ? 'task-card-selected' : ''}"
           >
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2 mb-1">
                   ${statusBadgeHtml(run.status || t.status)}
+                  ${run.attemptNo ? `<span class="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">Attempt #${escapeHtml(run.attemptNo)}</span>` : ''}
+                  ${isStuck ? `<span class="rounded bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-900"><i class="fas fa-exclamation-triangle mr-1"></i>POSSIBLY STUCK</span>` : ''}
                   <span class="text-[11px] font-semibold text-slate-600">${escapeHtml(t.workspaceName)}</span>
                   <span class="inline-flex items-center gap-1 rounded-md border ${hasOverride ? 'border-indigo-200 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600'} px-2 py-0.5 text-[10px] font-semibold" title="Model: ${escapeHtml(activeModelId)}">
                     <i class="fas fa-robot"></i>${escapeHtml(activeModelLabel)}${hasOverride ? ' (Override)' : ''}
@@ -881,6 +919,14 @@
                 </button>
                 <button
                   type="button"
+                  data-stop-task="${escapeHtml(t.id)}"
+                  class="rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800 cursor-pointer"
+                  title="Stop task and move to Stopped state"
+                >
+                  <i class="fas fa-pause-circle mr-1"></i>Stop
+                </button>
+                <button
+                  type="button"
                   data-kill-task="${escapeHtml(t.id)}"
                   class="btn-danger-strict rounded-lg bg-red-600 px-2.5 py-1 text-xs font-semibold !text-white text-white cursor-pointer"
                   style="color: #ffffff !important;"
@@ -889,6 +935,16 @@
                 </button>
               </div>
             </div>
+            ${
+              latestAiTick
+                ? `<div class="rounded-lg border ${isStuck ? 'border-amber-200 bg-amber-50/70 text-amber-900' : 'border-emerald-200 bg-emerald-50/60 text-emerald-950'} px-3 py-2 text-xs">
+                    <div class="font-semibold text-[10px] uppercase tracking-wider mb-0.5">
+                      <i class="fas fa-clock mr-1"></i>1m AI Update (#${escapeHtml(latestAiTick.index)} • ${escapeHtml((latestAiTick.activityState || 'active').toUpperCase())})
+                    </div>
+                    <div class="text-[11px] leading-snug">${escapeHtml(latestAiTick.summary)}</div>
+                  </div>`
+                : ''
+            }
             ${
               exactPrompt || descPreview
                 ? `<div class="rounded-lg border border-slate-200 bg-white/90 px-3 py-2 text-xs space-y-1">
@@ -1237,16 +1293,183 @@
       .join('');
   }
 
-  function populateWorkspaceDropdown() {
-    const select = document.getElementById('newTaskWorkspace');
-    const workspaces = Array.isArray(state.overview?.workspaces)
+  function renderDraftTasks() {
+    const section = document.getElementById('draftsSection');
+    const badge = document.getElementById('draftTasksBadge');
+    const container = document.getElementById('draftTasksContainer');
+    if (!section || !container) return;
+
+    const drafts = Array.isArray(state.overview?.draftTasks)
+      ? state.overview.draftTasks
+      : [];
+    badge.textContent = String(drafts.length);
+    if (drafts.length === 0) {
+      section.classList.add('hidden');
+      container.innerHTML = '';
+      return;
+    }
+
+    section.classList.remove('hidden');
+    container.innerHTML = drafts
+      .map((item) => {
+        const preview = extractTaskDescriptionPreview(item, 150);
+        return `<div class="px-5 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/80">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              ${statusBadgeHtml(item.status)}
+              <button
+                type="button"
+                data-open-details="${escapeHtml(item.id)}"
+                data-task-title="${escapeHtml(item.title)}"
+                class="font-semibold text-blue-600 hover:underline text-left cursor-pointer"
+              >
+                ${escapeHtml(item.title)}
+              </button>
+              <span class="text-[11px] font-medium text-slate-500">${escapeHtml(item.workspaceName || item.projectId)}</span>
+            </div>
+            ${preview ? `<div class="text-[11px] text-slate-500 mt-0.5 line-clamp-1">${escapeHtml(preview)}</div>` : ''}
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-start-task="${escapeHtml(item.id)}"
+              class="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-xs font-semibold !text-white text-white cursor-pointer"
+              style="color: #ffffff !important;"
+            >
+              <i class="fas fa-play mr-1"></i>Start
+            </button>
+            <button
+              type="button"
+              data-start-top-task="${escapeHtml(item.id)}"
+              class="rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-700 cursor-pointer"
+            >
+              <i class="fas fa-angle-double-up mr-1"></i>Start #1
+            </button>
+            <button
+              type="button"
+              data-cancel-task="${escapeHtml(item.id)}"
+              title="Cancel task"
+              aria-label="Cancel"
+              class="rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 px-2 py-1 text-red-600 cursor-pointer"
+            >
+              <i class="fas fa-trash-alt"></i>
+            </button>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function renderWorkerFleet() {
+    const container = document.getElementById('workerFleetContainer');
+    if (!container) return;
+    const workers = Array.isArray(state.workers) ? state.workers : [];
+    if (workers.length === 0) {
+      container.innerHTML = `<div class="col-span-full py-10 text-center text-xs text-slate-500">
+        No worker nodes registered yet. Start an orchestrator daemon with <code>npm run orchestrator</code>.
+      </div>`;
+      return;
+    }
+
+    container.innerHTML = workers
+      .map((w) => {
+        const isOnline = w.status === 'online';
+        const isDraining = Boolean(w.draining || w.status === 'draining');
+        const badgeCls = isOnline
+          ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+          : isDraining
+            ? 'bg-amber-100 text-amber-800 border-amber-200'
+            : 'bg-slate-100 text-slate-600 border-slate-200';
+        const labels = Array.isArray(w.labels) ? w.labels : [];
+        return `<div class="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-sm text-slate-900">${escapeHtml(w.workerId)}</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${badgeCls}">
+                  ${escapeHtml((w.status || 'online').toUpperCase())}
+                </span>
+              </div>
+              <div class="text-[11px] text-slate-500 mt-0.5">
+                Host: <code>${escapeHtml(w.hostname || 'localhost')}</code> • Platform: <code>${escapeHtml(w.platform || 'unknown')}</code> • PID <code>${escapeHtml(w.pid || 0)}</code>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-drain-worker="${escapeHtml(w.workerId)}"
+              data-drain-next="${isDraining ? 'false' : 'true'}"
+              class="rounded-lg border ${isDraining ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100' : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'} px-2.5 py-1 text-xs font-semibold cursor-pointer"
+            >
+              <i class="fas ${isDraining ? 'fa-play' : 'fa-pause'} mr-1"></i>${isDraining ? 'Resume' : 'Drain'}
+            </button>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-[11px] pt-2 border-t border-slate-100">
+            <div>
+              <span class="text-slate-400 block text-[10px] uppercase font-semibold">Active</span>
+              <span class="font-bold text-slate-800">${escapeHtml(w.activeCount || 0)} / ${escapeHtml(w.maxConcurrency || w.maxConcurrentObserved || 5)}</span>
+            </div>
+            <div>
+              <span class="text-slate-400 block text-[10px] uppercase font-semibold">Model</span>
+              <span class="font-mono text-slate-700 truncate block">${escapeHtml(w.defaultModelObserved || '—')}</span>
+            </div>
+            <div>
+              <span class="text-slate-400 block text-[10px] uppercase font-semibold">Heartbeat</span>
+              <span class="text-slate-700">${escapeHtml(formatDateTime(w.lastHeartbeatAt))}</span>
+            </div>
+          </div>
+          ${
+            labels.length > 0
+              ? `<div class="flex flex-wrap gap-1 pt-1">
+                  ${labels.map((l) => `<span class="rounded bg-slate-100 border border-slate-200 px-2 py-0.5 text-[10px] font-mono text-slate-600">${escapeHtml(l)}</span>`).join('')}
+                </div>`
+              : ''
+          }
+        </div>`;
+      })
+      .join('');
+  }
+
+  function getScopedWorkspacesList(showAllOverride = null) {
+    const all = Array.isArray(state.overview?.workspaces)
       ? state.overview.workspaces
       : [];
+    const wantAll =
+      showAllOverride !== null ? showAllOverride : state.workspaceScope === 'all';
+    if (wantAll) return all;
+    const mine = all.filter((w) => w.isMember);
+    return mine.length > 0 ? mine : all;
+  }
+
+  function populateWorkspaceFilterDropdown() {
+    const select = document.getElementById('workspaceFilterSelect');
+    if (!select) return;
+    const workspaces = getScopedWorkspacesList();
+    const prevVal = state.selectedProjectId || '';
+    select.innerHTML = [
+      '<option value="">All Selected Scope</option>',
+      ...workspaces.map(
+        (w) =>
+          `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}${w.isMember ? ' ★' : ''}</option>`
+      ),
+    ].join('');
+    if (prevVal && workspaces.some((w) => w.id === prevVal)) {
+      select.value = prevVal;
+    } else {
+      select.value = '';
+      state.selectedProjectId = '';
+    }
+  }
+
+  function populateWorkspaceDropdown() {
+    const select = document.getElementById('newTaskWorkspace');
+    if (!select) return;
+    const showAll = Boolean(document.getElementById('newTaskShowAllWorkspaces')?.checked);
+    const workspaces = getScopedWorkspacesList(showAll);
     const prevVal = select.value;
     select.innerHTML = workspaces
       .map(
         (w) =>
-          `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`
+          `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}${w.isMember ? ' (My Workspace)' : ''}</option>`
       )
       .join('');
     if (prevVal && workspaces.some((w) => w.id === prevVal)) {
@@ -1512,14 +1735,169 @@
     resolvePrivateMediaIn(panel);
   }
 
+  async function fetchAndSyncDrawerTaskDetails(opts = {}) {
+    const { workItemId } = state.logViewer;
+    if (!workItemId) return;
+    try {
+      const detail = await apiFetch(
+        `/admin/task-orchestrator/tasks/${encodeURIComponent(workItemId)}`
+      );
+      state.logViewer.detailData = detail;
+      const attemptSelect = document.getElementById('drawerAttemptSelect');
+      if (attemptSelect) {
+        const attempts = Array.isArray(detail.attempts) ? detail.attempts : [];
+        if (attempts.length > 0) {
+          attemptSelect.classList.remove('hidden');
+          const activeRunId = state.logViewer.selectedRunId || attempts[0].id;
+          state.logViewer.selectedRunId = activeRunId;
+          attemptSelect.innerHTML = attempts
+            .map(
+              (a, i) =>
+                `<option value="${escapeHtml(a.id)}"${a.id === activeRunId ? ' selected' : ''}>Attempt #${escapeHtml(a.attemptNo || attempts.length - i)} (${escapeHtml(a.status || '—')})</option>`
+            )
+            .join('');
+        } else {
+          attemptSelect.classList.add('hidden');
+          attemptSelect.innerHTML = '';
+        }
+      }
+    } catch (_) {}
+
+    if (state.logViewer.type === 'details') {
+      renderDrawerTaskDetails(opts);
+    } else if (state.logViewer.type === 'aiHistory') {
+      renderDrawerAiHistory();
+    } else if (state.logViewer.type === 'artifacts') {
+      renderDrawerArtifacts();
+    }
+  }
+
+  function renderDrawerAiHistory() {
+    const panel = document.getElementById('taskDetailsPanel');
+    const pre = document.getElementById('logContentPre');
+    const badge = document.getElementById('logSourceBadge');
+    pre.classList.add('hidden');
+    panel.classList.remove('hidden');
+
+    const detail = state.logViewer.detailData;
+    const attempts = Array.isArray(detail?.attempts) ? detail.attempts : [];
+    const selectedAttempt =
+      attempts.find((a) => a.id === state.logViewer.selectedRunId) || attempts[0];
+    const entries =
+      (Array.isArray(selectedAttempt?.aiHistory) && selectedAttempt.aiHistory.length > 0
+        ? selectedAttempt.aiHistory
+        : detail?.aiHistory) || [];
+
+    badge.textContent = `1-Minute AI History (${entries.length} update${entries.length === 1 ? '' : 's'})`;
+
+    if (entries.length === 0) {
+      panel.innerHTML = `<div class="rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-500">
+        No 1-minute AI progress updates recorded yet for this attempt.
+      </div>`;
+      return;
+    }
+
+    panel.innerHTML = `<div class="space-y-2.5">
+      ${entries
+        .slice()
+        .reverse()
+        .map((e) => {
+          const isStuck = e.activityState === 'possibly_stuck';
+          const isIdle = e.activityState === 'idle';
+          const borderCls = isStuck
+            ? 'border-amber-300 bg-amber-50/70'
+            : isIdle
+              ? 'border-slate-200 bg-slate-50'
+              : 'border-emerald-200 bg-white';
+          const pillCls = isStuck
+            ? 'bg-amber-100 text-amber-900 border-amber-300'
+            : isIdle
+              ? 'bg-slate-200 text-slate-700 border-slate-300'
+              : 'bg-emerald-100 text-emerald-800 border-emerald-200';
+          const tools = Array.isArray(e.recentToolCalls) ? e.recentToolCalls : [];
+          const files = Array.isArray(e.filesTouched) ? e.filesTouched : [];
+          return `<div class="rounded-xl border ${borderCls} p-3.5 shadow-2xs space-y-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-900">Minute #${escapeHtml(e.index)}</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${pillCls}">${escapeHtml((e.activityState || 'active').toUpperCase())}</span>
+                <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">${escapeHtml(e.phase || 'running')}</span>
+              </div>
+              <span class="text-[11px] text-slate-500">${escapeHtml(formatDateTime(e.timestamp))} • ${escapeHtml(e.elapsedSeconds || 0)}s elapsed</span>
+            </div>
+            <div class="text-slate-800 leading-relaxed">${escapeHtml(e.summary)}</div>
+            ${
+              tools.length > 0 || files.length > 0
+                ? `<div class="flex flex-wrap gap-1 pt-1">
+                    ${tools.map((t) => `<span class="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-mono text-[10px] text-blue-800"><i class="fas fa-wrench mr-1"></i>${escapeHtml(t)}</span>`).join('')}
+                    ${files.map((f) => `<span class="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-700"><i class="fas fa-file mr-1"></i>${escapeHtml(f)}</span>`).join('')}
+                  </div>`
+                : ''
+            }
+          </div>`;
+        })
+        .join('')}
+    </div>`;
+  }
+
+  function renderDrawerArtifacts() {
+    const panel = document.getElementById('taskDetailsPanel');
+    const pre = document.getElementById('logContentPre');
+    const badge = document.getElementById('logSourceBadge');
+    pre.classList.add('hidden');
+    panel.classList.remove('hidden');
+
+    const detail = state.logViewer.detailData;
+    const deliverables = Array.isArray(detail?.deliverables) ? detail.deliverables : [];
+    badge.textContent = `${deliverables.length} Artifact(s)`;
+
+    if (deliverables.length === 0) {
+      panel.innerHTML = `<div class="rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-500">
+        No deliverables or artifacts attached to this task yet.
+      </div>`;
+      return;
+    }
+
+    panel.innerHTML = `
+      <div class="space-y-3">
+        ${deliverables
+          .map((f) => {
+            const name = f.name || f.fileName || f.title || f.id || 'Deliverable';
+            const fileId = f.id || '';
+            const ref = f.url || f.path || f.id || '';
+            const sizeLabel = f.size ? `${Math.round(f.size / 1024)} KB` : '';
+            return `<div class="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-semibold text-xs text-slate-900 truncate">${escapeHtml(name)}</div>
+                <div class="text-[11px] text-slate-500">${escapeHtml(f.mimeType || f.extension || 'file')} ${sizeLabel ? `• ${escapeHtml(sizeLabel)}` : ''}</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                ${
+                  fileId
+                    ? `<button type="button" data-preview-artifact="${escapeHtml(fileId)}" data-artifact-name="${escapeHtml(name)}" class="rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-700 cursor-pointer">
+                        <i class="fas fa-eye mr-1"></i>Preview
+                      </button>`
+                    : ''
+                }
+                <button type="button" data-deliverable-ref="${escapeHtml(ref)}" data-deliverable-name="${escapeHtml(name)}" class="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 cursor-pointer">
+                  <i class="fas fa-download mr-1"></i>Download
+                </button>
+              </div>
+            </div>`;
+          })
+          .join('')}
+        <div id="artifactPreviewContainer" class="hidden rounded-xl border border-slate-200 bg-white p-4 space-y-2"></div>
+      </div>`;
+  }
+
   async function loadAndRenderDrawerLog() {
-    const { workItemId, type } = state.logViewer;
+    const { workItemId, type, selectedRunId } = state.logViewer;
     if (!workItemId) return;
 
     syncDrawerTabStyles(type);
 
-    if (type === 'details') {
-      renderDrawerTaskDetails();
+    if (type === 'details' || type === 'aiHistory' || type === 'artifacts') {
+      await fetchAndSyncDrawerTaskDetails();
       return;
     }
 
@@ -1532,8 +1910,10 @@
     pre.textContent = 'Fetching private execution artifact via s3-file.service.ts...';
 
     try {
+      const qs = new URLSearchParams({ type });
+      if (selectedRunId) qs.set('runId', selectedRunId);
       const data = await apiFetch(
-        `/admin/task-orchestrator/tasks/${encodeURIComponent(workItemId)}/logs?type=${encodeURIComponent(type)}`
+        `/admin/task-orchestrator/tasks/${encodeURIComponent(workItemId)}/logs?${qs.toString()}`
       );
       badge.textContent = data.s3Key
         ? `S3 Private Key: ${data.s3Key}`
@@ -1573,6 +1953,8 @@
       workItemId,
       title: title || task?.title || workItemId,
       type: initialType || 'details',
+      selectedRunId: null,
+      detailData: null,
     };
     document.getElementById('logDrawerTitle').textContent =
       title || task?.title || 'Task Details & Execution Logs';
@@ -1611,18 +1993,61 @@
     // Tab switching
     const switchTab = (tab) => {
       state.activeTab = tab;
-      const isQueue = tab === 'queue';
-      document.getElementById('tabPanelQueue').classList.toggle('hidden', !isQueue);
-      document.getElementById('tabPanelHistory').classList.toggle('hidden', isQueue);
-      document.getElementById('tabBtnQueue').className = isQueue
-        ? 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-blue-600 text-blue-600 cursor-pointer'
-        : 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 cursor-pointer';
-      document.getElementById('tabBtnHistory').className = !isQueue
-        ? 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-blue-600 text-blue-600 cursor-pointer'
-        : 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 cursor-pointer';
+      document.getElementById('tabPanelQueue').classList.toggle('hidden', tab !== 'queue');
+      document.getElementById('tabPanelHistory').classList.toggle('hidden', tab !== 'history');
+      document.getElementById('tabPanelWorkers').classList.toggle('hidden', tab !== 'workers');
+      const activeCls = 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-blue-600 text-blue-600 cursor-pointer';
+      const idleCls = 'px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 cursor-pointer';
+      document.getElementById('tabBtnQueue').className = tab === 'queue' ? activeCls : idleCls;
+      document.getElementById('tabBtnHistory').className = tab === 'history' ? activeCls : idleCls;
+      document.getElementById('tabBtnWorkers').className = tab === 'workers' ? activeCls : idleCls;
+      if (tab === 'workers') {
+        refreshAllData({ silent: true });
+      }
     };
     document.getElementById('tabBtnQueue').addEventListener('click', () => switchTab('queue'));
     document.getElementById('tabBtnHistory').addEventListener('click', () => switchTab('history'));
+    document.getElementById('tabBtnWorkers').addEventListener('click', () => switchTab('workers'));
+    document.getElementById('refreshWorkersBtn')?.addEventListener('click', () => refreshAllData());
+
+    // Workspace scope toggle & filter
+    const syncScopeButtons = () => {
+      const isMine = state.workspaceScope === 'mine';
+      const mineBtn = document.getElementById('scopeMineBtn');
+      const allBtn = document.getElementById('scopeAllBtn');
+      if (mineBtn && allBtn) {
+        if (isMine) {
+          mineBtn.className = 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 !text-white text-white cursor-pointer';
+          mineBtn.style.setProperty('color', '#ffffff', 'important');
+          allBtn.className = 'px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer';
+          allBtn.style.removeProperty('color');
+        } else {
+          allBtn.className = 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-blue-600 !text-white text-white cursor-pointer';
+          allBtn.style.setProperty('color', '#ffffff', 'important');
+          mineBtn.className = 'px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer';
+          mineBtn.style.removeProperty('color');
+        }
+      }
+    };
+    document.getElementById('scopeMineBtn')?.addEventListener('click', () => {
+      state.workspaceScope = 'mine';
+      state.selectedProjectId = '';
+      syncScopeButtons();
+      refreshAllData();
+    });
+    document.getElementById('scopeAllBtn')?.addEventListener('click', () => {
+      state.workspaceScope = 'all';
+      state.selectedProjectId = '';
+      syncScopeButtons();
+      refreshAllData();
+    });
+    document.getElementById('workspaceFilterSelect')?.addEventListener('change', (e) => {
+      state.selectedProjectId = e.target.value || '';
+      refreshAllData();
+    });
+    document.getElementById('newTaskShowAllWorkspaces')?.addEventListener('change', () => {
+      populateWorkspaceDropdown();
+    });
 
     // Live MAX_CONCURRENT update
     document.getElementById('applyConcurrencyBtn').addEventListener('click', async () => {
@@ -1735,9 +2160,15 @@
       try {
         const projectId = document.getElementById('newTaskWorkspace').value;
         const preferredModel = (document.getElementById('newTaskModel')?.value || '').trim() || null;
+        const priority = parseInt(document.getElementById('newTaskPriority')?.value || '2', 10) || 2;
+        const labelsRaw = (document.getElementById('newTaskLabels')?.value || '').trim();
+        const requiredLabels = labelsRaw
+          ? labelsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
         const title = document.getElementById('newTaskTitle').value.trim();
         const bodyMarkdown = document.getElementById('newTaskBody').value.trim();
         const pinToTop = document.getElementById('newTaskPinTop').checked;
+        const startImmediately = document.getElementById('newTaskStartNow')?.checked !== false;
 
         await apiFetch('/admin/task-orchestrator/queue/tasks', {
           method: 'POST',
@@ -1746,18 +2177,28 @@
             title,
             summary: title,
             bodyMarkdown,
+            priority,
             pinToTop,
+            startImmediately,
+            ...(requiredLabels && requiredLabels.length > 0 ? { requiredLabels } : {}),
             ...(preferredModel ? { preferredModel } : {}),
           },
         });
         document.getElementById('newTaskTitle').value = '';
         document.getElementById('newTaskBody').value = '';
+        if (document.getElementById('newTaskLabels')) {
+          document.getElementById('newTaskLabels').value = '';
+        }
         if (document.getElementById('newTaskModel')) {
           document.getElementById('newTaskModel').value = '';
         }
         closeModal();
         showToast(
-          pinToTop ? 'Task pinned at Rank #1!' : 'Task added to queue.',
+          !startImmediately
+            ? 'Task saved as Draft.'
+            : pinToTop
+              ? 'Task pinned at Rank #1!'
+              : 'Task added to queue.',
           'success'
         );
         await refreshAllData();
@@ -1845,6 +2286,10 @@
         state.logViewer.type = btn.getAttribute('data-log-type') || 'details';
         loadAndRenderDrawerLog();
       });
+    });
+    document.getElementById('drawerAttemptSelect')?.addEventListener('change', (e) => {
+      state.logViewer.selectedRunId = e.target.value || null;
+      loadAndRenderDrawerLog();
     });
 
     // Delegated per-task model override changes (Queue rows & Task Inspector Drawer)
@@ -1983,6 +2428,88 @@
           await refreshAllData();
         } catch (err) {
           showToast(err.message, 'error');
+        }
+        return;
+      }
+
+      const startBtn = ev.target.closest('[data-start-task], [data-start-top-task]');
+      if (startBtn) {
+        const isTop = startBtn.hasAttribute('data-start-top-task');
+        const id = startBtn.getAttribute(isTop ? 'data-start-top-task' : 'data-start-task');
+        try {
+          await apiFetch(`/admin/task-orchestrator/tasks/${encodeURIComponent(id)}/control`, {
+            method: 'POST',
+            body: { action: isTop ? 'start_top' : 'start' },
+          });
+          showToast(isTop ? 'Task started at Rank #1!' : 'Task started and queued.', 'success');
+          await refreshAllData();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        return;
+      }
+
+      const stopBtn = ev.target.closest('[data-stop-task]');
+      if (stopBtn) {
+        const id = stopBtn.getAttribute('data-stop-task');
+        try {
+          await apiFetch(`/admin/task-orchestrator/tasks/${encodeURIComponent(id)}/control`, {
+            method: 'POST',
+            body: { action: 'stop' },
+          });
+          showToast('Task stopped.', 'info');
+          await refreshAllData();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        return;
+      }
+
+      const drainBtn = ev.target.closest('[data-drain-worker]');
+      if (drainBtn) {
+        const workerId = drainBtn.getAttribute('data-drain-worker');
+        const draining = drainBtn.getAttribute('data-drain-next') === 'true';
+        try {
+          await apiFetch(`/admin/task-orchestrator/workers/${encodeURIComponent(workerId)}/drain`, {
+            method: 'POST',
+            body: { draining },
+          });
+          showToast(draining ? `Worker ${workerId} draining.` : `Worker ${workerId} resumed.`, 'success');
+          await refreshAllData();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        return;
+      }
+
+      const previewBtn = ev.target.closest('[data-preview-artifact]');
+      if (previewBtn && state.logViewer.workItemId) {
+        const fileId = previewBtn.getAttribute('data-preview-artifact');
+        const fileName = previewBtn.getAttribute('data-artifact-name') || 'Preview';
+        const box = document.getElementById('artifactPreviewContainer');
+        if (box) {
+          box.classList.remove('hidden');
+          box.innerHTML = '<div class="text-xs text-slate-500">Loading preview...</div>';
+          try {
+            const res = await apiFetch(
+              `/admin/task-orchestrator/tasks/${encodeURIComponent(state.logViewer.workItemId)}/deliverables/${encodeURIComponent(fileId)}/content`
+            );
+            if (res.extension === 'html' || res.extension === 'htm') {
+              const safeDoc = escapeHtml(res.textContent || '');
+              box.innerHTML = `<div class="text-xs font-bold text-slate-700">${escapeHtml(fileName)}</div>
+                <iframe sandbox="allow-scripts" class="w-full h-96 border border-slate-200 rounded-lg bg-white" srcdoc="${safeDoc}"></iframe>`;
+            } else if (res.textContent !== undefined) {
+              box.innerHTML = `<div class="text-xs font-bold text-slate-700">${escapeHtml(fileName)}</div>
+                <pre class="terminal-pre rounded-lg p-3 max-h-80 overflow-auto whitespace-pre-wrap text-xs">${escapeHtml(res.textContent)}</pre>`;
+            } else if (String(res.mimeType || '').startsWith('image/')) {
+              box.innerHTML = `<div class="text-xs font-bold text-slate-700">${escapeHtml(fileName)}</div>
+                <img src="data:${escapeHtml(res.mimeType)};base64,${res.contentBase64}" class="max-w-full rounded-lg border border-slate-200" />`;
+            } else {
+              box.innerHTML = `<div class="text-xs text-slate-600">Binary file (${escapeHtml(res.mimeType)}). Use Download to open.</div>`;
+            }
+          } catch (err) {
+            box.innerHTML = `<div class="text-xs text-red-600">Preview failed: ${escapeHtml(err.message)}</div>`;
+          }
         }
       }
     });

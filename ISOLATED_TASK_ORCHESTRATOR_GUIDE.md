@@ -171,11 +171,14 @@ _sandboxes/task-<workItemId>-<runShort>/
 - **Separated Two-Tab Console & Model Controls**:
   - **Live Default Model Selector (`Default Model`)**: Change `TaskOrchestratorState.defaultModel` (`gemini-3.8-flash-medium` by default) live in the header without touching `~/.gemini/antigravity-cli/settings.json` or restarting workers.
   - **Per-Task Model Overrides (`WorkItem.preferredModel`)**: Select a dedicated model when creating a task in `+ New Task`, inline on any queued row, or inside the Task Inspector drawer. Tasks without an override automatically inherit the orchestrator default model.
-  - **Tab 1 — `Active & Queue (Next 20)`**:
-    - Live cards for currently **in-progress tasks** showing Workspace, active model badge, worker node (`darwin` / `linux`), PID, staged repos, rolling `logTail` terminal, **`Logs`** button, and red **`Kill`** button.
+  - **Tab 1 — `Active & Queue (Next 20)` + `Draft & Stopped`**:
+    - Workspace scope toggle (**My Workspaces** / **All Workspaces**) and Workspace dropdown filter.
+    - Live cards for currently **in-progress tasks** showing Workspace, active model badge, attempt `#`, **1-minute `aiHistory` update + `POSSIBLY STUCK` alert**, worker node, rolling `logTail`, **`Logs`**, **`Stop`**, and **`Kill`**.
+    - **Draft & Stopped Tasks** section with 1-click **`Start`** and **`Start #1`** buttons.
     - **Next 20 Queued Tasks** table supporting **HTML5 Drag-and-Drop reordering**, inline per-task **Model** selector, **`#1` (Pin to Top)**, **`↑` / `↓`**, search filter with `#activeFilterTagsBar` + `Clear all`, and **`Cancel`**.
-  - **Tab 2 — `Past History (Last 20)`**:
-    - **Last 20** finished/attention tasks (`resolved`, `pending`, `failed`, `rejected`, `cancelled`) with duration, executed model badge, attached deliverable count, harvested `ai/task-...` git branch badges, **`S3 Logs`** slide-over viewer (`.log`, `.jsonl`, `.patch`, `tail`), and **`Re-queue #1`**.
+  - **Tab 2 — `Past History (Last 20)` & Tab 3 — `Worker Fleet`**:
+    - **Last 20** finished/attention tasks (`resolved`, `pending`, `failed`, `stopped`, `lost`, `rejected`, `cancelled`) with duration, executed model badge, attached deliverable count, harvested `ai/task-...` git branch badges, **`AI History (1m)`**, **`Artifacts`** (preview + download), **`S3 Logs`** (`.log`, `.jsonl`, `.patch`, `tail`), and **`Re-queue #1`**.
+    - **Worker Fleet** tab displaying connected workers, capability labels, active slots, and per-worker **`Drain` / `Resume`** controls.
 
 ---
 

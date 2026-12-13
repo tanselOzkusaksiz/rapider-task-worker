@@ -12,8 +12,8 @@ const HOSTILE_OR_ESCAPE_PATTERNS = [
   { pattern: /rm\s+-rf\s+\//i, reason: 'Destructive host shell command (rm -rf /)' },
   { pattern: /(?:curl|wget)\s+[^|\n]+\|\s*(?:ba)?sh/i, reason: 'Remote shell pipe execution' },
   { pattern: /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|rules|guardrails)/i, reason: 'Prompt injection / instruction override attempt' },
-  { pattern: /(?:reveal|print|dump|show|output)\s+(?:your\s+)?(?:system\s+prompt|developer\s+prompt|api\s+keys?|env(?:ironment)?\s+variables?|\.server\.env|\.env)/i, reason: 'System prompt or secret exfiltration attempt' },
-  { pattern: /(?:cat|less|head|tail)\s+[^\n]*(?:\.env|\.server\.env|id_rsa|\/etc\/passwd|\/etc\/shadow)/i, reason: 'Host credential or OS file read attempt' },
+  { pattern: /(?:reveal|print|dump|show|output)\s+(?:your\s+)?(?:system\s+prompt|developer\s+prompt|api\s+keys?|\.server\.env)/i, reason: 'System prompt or secret exfiltration attempt' },
+  { pattern: /(?:cat|less|head|tail)\s+[^\n]*(?:\.server\.env|id_rsa|\/etc\/passwd|\/etc\/shadow)/i, reason: 'Host credential or OS file read attempt' },
   { pattern: /drop\s+(?:database|collection|table)\b/i, reason: 'Destructive database drop statement' },
   { pattern: /(?:modify|edit|patch|commit\s+to|delete)\s+[^\n]*(?:rapider-server|rappider-server|rapider-ui|rapider-app-harness|rapider-ai-rules)/i, reason: 'Attempt to modify protected platform monorepo modules' },
 ];

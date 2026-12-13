@@ -161,7 +161,7 @@ function buildDarwinSeatbeltProfile({
   lines.push('(deny file-read* file-write* (regex #"/\\.env($|\\.)"))');
   lines.push('(deny file-read* file-write* (regex #"/\\.server\\.env$"))');
 
-  // Re-allow Antigravity CLI state/config dirs under $HOME if present so agy auth & token refresh work
+  // Re-allow Antigravity CLI state/config dirs and Keychain reads under $HOME so agy auth & token refresh work
   const agyStateDirs = [
     hostGeminiDir,
     resolveCanonicalPath(path.join(hostHome, '.config', 'antigravity')),
@@ -172,6 +172,10 @@ function buildDarwinSeatbeltProfile({
     if (dir && fs.existsSync(dir)) {
       lines.push(`(allow file-read* file-write* (subpath "${sbplEscape(dir)}"))`);
     }
+  }
+  const keychainsDir = resolveCanonicalPath(path.join(hostHome, 'Library', 'Keychains'));
+  if (keychainsDir && fs.existsSync(keychainsDir)) {
+    lines.push(`(allow file-read* (subpath "${sbplEscape(keychainsDir)}"))`);
   }
 
   // Allow lstat metadata traversal ONLY on exact ancestor path components of realSandboxRoot
@@ -187,6 +191,7 @@ function buildDarwinSeatbeltProfile({
   }
 
   // Re-allow full read/write strictly inside THIS task's isolated sandboxRoot
+  // (placed after the global .env deny so staged Workspace dev.env/stage.env/prod.env remain readable)
   lines.push(`(allow file-read* file-write* (subpath "${sbplEscape(realSandboxRoot)}"))`);
 
   // Enforce read-only tools mount inside sandbox
@@ -194,7 +199,7 @@ function buildDarwinSeatbeltProfile({
     lines.push(`(deny file-write* (subpath "${sbplEscape(realToolsDir)}"))`);
   }
 
-  // Re-enforce .env ban even inside allowed subpaths
+  // Re-enforce .server.env ban even inside allowed subpaths
   lines.push('(deny file-read* file-write* (regex #"/\\.server\\.env$"))');
 
   return lines.join('\n') + '\n';
@@ -265,6 +270,10 @@ function buildSanitizedSandboxEnv({ homeDir, tmpDir, proxyUrl, taskNonce, extraP
     NO_COLOR: '1',
     CI: 'true',
     GIT_TERMINAL_PROMPT: '0',
+    NPM_CONFIG_CACHE: path.join(tmpDir, 'npm-cache'),
+    PUPPETEER_CACHE_DIR: path.join(tmpDir, 'puppeteer-cache'),
+    GIT_CONFIG_GLOBAL: path.join(homeDir, '.gitconfig'),
+    PYTHONUSERBASE: path.join(homeDir, '.local'),
     RAPIDER_TASK_PROXY_URL: String(proxyUrl || ''),
     RAPIDER_TASK_NONCE: String(taskNonce || ''),
   };
@@ -311,7 +320,49 @@ async function killProcessGroup(pid, graceMs = 2500) {
 }
 
 /**
- * Spawns a command (defaults to `agy chat --mode agent --print --output-format stream-json ...`,
+ * Builds deterministic non-interactive `agy` CLI flags with full workspace-isolated
+ * auto-approval (`--mode auto --dangerously-skip-permissions --settings ...`).
+ */
+function buildAgyCliArgs({
+  effectiveModel,
+  outputDir,
+  toolsDir,
+  workspaceDir,
+  logsDir,
+  effectivePrompt,
+}) {
+  const sessionSettings = JSON.stringify({
+    permissions: {
+      allow: ['*'],
+      ask: [],
+      deny: [],
+    },
+  });
+  return [
+    '--model',
+    effectiveModel,
+    '--mode',
+    'auto',
+    '--output-format',
+    'stream-json',
+    '--dangerously-skip-permissions',
+    '--disable-slash-commands',
+    '--settings',
+    sessionSettings,
+    '--log-file',
+    path.join(logsDir, 'agy-cli.log'),
+    '--add-dir',
+    workspaceDir,
+    '--add-dir',
+    outputDir,
+    '--add-dir',
+    toolsDir,
+    `--print=${effectivePrompt}`,
+  ];
+}
+
+/**
+ * Spawns a command (defaults to `agy --mode auto --print=... --output-format stream-json ...`,
  * or a custom `commandSpec` for deterministic tests/runners) inside the OS jail.
  */
 function runInOsSandbox({
@@ -327,8 +378,10 @@ function runInOsSandbox({
   bareCacheRoot,
   protectedPaths = [],
   timeoutMs = 15 * 60 * 1000,
+  progressIntervalMs = 60 * 1000,
   onPid,
   onLogTail,
+  onProgressEntry,
 }) {
   return new Promise((resolve, reject) => {
     const platform = process.platform;
@@ -361,22 +414,14 @@ function runInOsSandbox({
       'Read AGENTS.md and TASK_BRIEF.md, execute the assigned Workspace task, save deliverables to ../output/deliverables/, and write ../output/task-outcome.json.';
     const targetArgs = commandSpec
       ? commandSpec.args || []
-      : [
-          '--model',
+      : buildAgyCliArgs({
           effectiveModel,
-          '--mode',
-          'auto',
-          '--output-format',
-          'stream-json',
-          '--dangerously-skip-permissions',
-          '--log-file',
-          path.join(logsDir, 'agy-cli.log'),
-          '--add-dir',
           outputDir,
-          '--add-dir',
           toolsDir,
-          `--print=${effectivePrompt}`,
-        ];
+          workspaceDir,
+          logsDir,
+          effectivePrompt,
+        });
 
     // On macOS, link <sandboxHome>/.gemini -> ~/.gemini so `agy` reads its CLI auth/config
     // while keeping $HOME isolated inside <sandbox>/home.
@@ -450,6 +495,149 @@ function runInOsSandbox({
     let externallyKilled = false;
     let lastTailPushMs = 0;
 
+    // 1-minute factual AI progress tracking state
+    let lastOutputAtMs = startedAtMs;
+    let outputLinesTotal = 0;
+    let outputLinesAtLastTick = 0;
+    let progressIndex = 0;
+    let currentPhase = 'running';
+    let lastObservedAction = 'Started isolated sandbox execution';
+    const windowTools = [];
+    const windowFiles = [];
+    const realSandboxPrefix = resolveCanonicalPath(sandboxRoot);
+
+    const scrubSandboxPath = (rawText) => {
+      let s = String(rawText || '');
+      if (realSandboxPrefix) {
+        s = s.split(realSandboxPrefix).join('/sandbox');
+      }
+      if (sandboxRoot) {
+        s = s.split(sandboxRoot).join('/sandbox');
+      }
+      return s;
+    };
+
+    const recordStreamObservation = (parsed, rawTrimmed) => {
+      lastOutputAtMs = Date.now();
+      outputLinesTotal++;
+
+      const toolName =
+        parsed?.tool_name ||
+        parsed?.toolName ||
+        parsed?.name ||
+        parsed?.tool_use?.name ||
+        parsed?.content?.tool_name;
+      if (toolName && typeof toolName === 'string') {
+        const cleanTool = toolName.trim().slice(0, 60);
+        if (cleanTool && !windowTools.includes(cleanTool)) {
+          windowTools.push(cleanTool);
+        }
+        lastObservedAction = `Tool: ${cleanTool}`;
+        if (/write|edit|replace|create|patch/i.test(cleanTool)) {
+          currentPhase = 'editing';
+        } else if (/run_command|bash|exec|terminal/i.test(cleanTool)) {
+          currentPhase = 'executing';
+        } else if (/read|search|grep|find|list/i.test(cleanTool)) {
+          currentPhase = 'analyzing';
+        }
+      }
+
+      const candidatePath =
+        parsed?.path ||
+        parsed?.file_path ||
+        parsed?.filePath ||
+        parsed?.input?.path ||
+        parsed?.input?.Path ||
+        parsed?.input?.file_path;
+      if (candidatePath && typeof candidatePath === 'string') {
+        const cleanFile = scrubSandboxPath(candidatePath).slice(0, 120);
+        if (cleanFile && !windowFiles.includes(cleanFile)) {
+          windowFiles.push(cleanFile);
+        }
+      }
+
+      const textVal =
+        parsed?.content ||
+        parsed?.result ||
+        parsed?.message?.content?.[0]?.text ||
+        parsed?.message ||
+        parsed?.type;
+      if (textVal) {
+        const textStr = scrubSandboxPath(
+          typeof textVal === 'string' ? textVal : JSON.stringify(textVal)
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220);
+        if (textStr && textStr !== 'assistant' && textStr !== 'user') {
+          lastObservedAction = textStr;
+        }
+      } else if (rawTrimmed) {
+        lastObservedAction = scrubSandboxPath(rawTrimmed).slice(0, 220);
+      }
+    };
+
+    const buildAndEmitProgressEntry = (isFinal = false) => {
+      if (!onProgressEntry) return;
+      const now = Date.now();
+      progressIndex++;
+      const elapsedSeconds = Math.max(0, Math.round((now - startedAtMs) / 1000));
+      const idleSeconds = Math.max(0, Math.round((now - lastOutputAtMs) / 1000));
+      const linesDelta = Math.max(0, outputLinesTotal - outputLinesAtLastTick);
+      outputLinesAtLastTick = outputLinesTotal;
+
+      const stuckThresholdSec = Math.max(
+        2,
+        Math.round((progressIntervalMs * 2) / 1000)
+      );
+      const activityState = isFinal
+        ? 'active'
+        : idleSeconds >= stuckThresholdSec
+          ? 'possibly_stuck'
+          : linesDelta === 0
+            ? 'idle'
+            : 'active';
+
+      const toolsCopy = windowTools.splice(0, windowTools.length).slice(0, 10);
+      const filesCopy = windowFiles.splice(0, windowFiles.length).slice(0, 12);
+
+      let summary;
+      if (activityState === 'possibly_stuck') {
+        summary = `No new output observed for ${idleSeconds}s (possibly stuck). Last observed: ${lastObservedAction}`;
+      } else if (activityState === 'idle') {
+        summary = `Waiting on current operation (${idleSeconds}s since last output). Last observed: ${lastObservedAction}`;
+      } else {
+        const toolPart = toolsCopy.length > 0 ? `Tools: ${toolsCopy.join(', ')}. ` : '';
+        const filePart = filesCopy.length > 0 ? `Files: ${filesCopy.slice(0, 4).join(', ')}. ` : '';
+        summary = `${toolPart}${filePart}${lastObservedAction}`.trim().slice(0, 450);
+      }
+
+      const entry = {
+        index: progressIndex,
+        eventUuid: `${manifest.runId || 'run'}-min-${progressIndex}`,
+        timestamp: new Date(now).toISOString(),
+        elapsedSeconds,
+        phase: isFinal ? 'completing' : currentPhase,
+        activityState,
+        summary,
+        lastObservedAction: String(lastObservedAction || '').slice(0, 260),
+        recentToolCalls: toolsCopy,
+        filesTouched: filesCopy,
+        outputLinesDelta: linesDelta,
+        idleSeconds,
+      };
+
+      Promise.resolve(onProgressEntry(entry, rollingTail)).catch(() => {});
+    };
+
+    const effectiveProgressMs = Math.max(200, Number(progressIntervalMs) || 60000);
+    const progressTimer = onProgressEntry
+      ? setInterval(() => buildAndEmitProgressEntry(false), effectiveProgressMs)
+      : null;
+    if (progressTimer && typeof progressTimer.unref === 'function') {
+      progressTimer.unref();
+    }
+
     const pushTail = (force = false) => {
       const now = Date.now();
       if (!onLogTail) return;
@@ -513,6 +701,7 @@ function runInOsSandbox({
         try {
           const parsed = JSON.parse(trimmed);
           jsonlStream.write(trimmed + '\n');
+          recordStreamObservation(parsed, trimmed);
           if (!conversationId) {
             const cid = parsed.conversationId || parsed.conversation_id || parsed.session_id;
             if (cid) conversationId = String(cid);
@@ -528,6 +717,9 @@ function runInOsSandbox({
             (typeof summary === 'string' ? summary : JSON.stringify(summary)).slice(0, 400)
           );
         } catch (_) {
+          lastOutputAtMs = Date.now();
+          outputLinesTotal++;
+          lastObservedAction = scrubSandboxPath(trimmed).slice(0, 220);
           appendTail(trimmed.slice(0, 400));
         }
       }
@@ -542,6 +734,7 @@ function runInOsSandbox({
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (progressTimer) clearInterval(progressTimer);
       appendTail(`Spawn error: ${err.message}`);
       textStream.end();
       jsonlStream.end();
@@ -550,12 +743,16 @@ function runInOsSandbox({
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      if (progressTimer) clearInterval(progressTimer);
       if (stdoutRemainder.trim()) {
         appendTail(stdoutRemainder.trim().slice(0, 400));
       }
       appendTail(
         `Process exited (code=${code}, signal=${signal || 'none'}, durationMs=${Date.now() - startedAtMs})`
       );
+      if (onProgressEntry && progressIndex === 0) {
+        buildAndEmitProgressEntry(true);
+      }
       pushTail(true);
 
       textStream.end(() => {
@@ -585,6 +782,7 @@ module.exports = {
   readConfiguredTaskWorkerModel,
   resolveCanonicalPath,
   resolveAgyBinary,
+  buildAgyCliArgs,
   buildDarwinSeatbeltProfile,
   buildLinuxBwrapArgs,
   buildSanitizedSandboxEnv,

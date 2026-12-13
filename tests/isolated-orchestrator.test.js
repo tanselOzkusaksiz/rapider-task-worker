@@ -662,3 +662,92 @@ test('Worker model precedence: default gemini-4-hydrogen-high, live orchestrator
   assert.equal(inheritRun.body.resolvedModel, 'gemini-4-argon-high');
   assert.equal(overrideRun.body.resolvedModel, 'claude-opus-5-5-medium');
 });
+
+test('1-minute aiHistory progress ticks, 409 fencing abort, and expanded Workspace ScopedTaskProxyServer', async (t) => {
+  const { isAllowedWorkspaceApiPath } = require('../scripts/scoped-task-proxy');
+  assert.equal(isAllowedWorkspaceApiPath('/project-files', 'GET'), true);
+  assert.equal(isAllowedWorkspaceApiPath('/notebooks', 'GET'), true);
+  assert.equal(isAllowedWorkspaceApiPath('/workflows/wf-1/execute', 'POST'), true);
+  assert.equal(isAllowedWorkspaceApiPath('/admin/users', 'GET'), false);
+  assert.equal(isAllowedWorkspaceApiPath('/projects', 'GET'), false);
+
+  const tmpBase = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'rapider-orch-progress-'))
+  );
+  t.after(() => {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  const workspacesRoot = path.join(tmpBase, 'WORKSPACES');
+  const appsCloneRoot = path.join(tmpBase, 'APPS');
+  const bareCacheRoot = path.join(tmpBase, '_repo-cache');
+  const sandboxesRoot = path.join(tmpBase, '_sandboxes');
+
+  const wsDir = path.join(workspacesRoot, 'proj-progress');
+  ensureGitRepoAndIdleBranch(wsDir, 'proj-progress', 'Progress Workspace');
+  parkWorkspaceRepo('proj-progress', { workspacesRoot });
+
+  const progressEntries = [];
+  let claimedOnce = false;
+  let abortedOnConflict = false;
+
+  const orch = new IsolatedTaskOrchestrator({
+    once: true,
+    offline: true,
+    progressIntervalMs: 220,
+    sandboxesRoot,
+    workspacesRoot,
+    appsCloneRoot,
+    bareCacheRoot,
+    customCommandSpec: {
+      command: process.execPath,
+      args: [
+        '-e',
+        `console.log(JSON.stringify({ type: 'tool_use', name: 'query-data', path: 'workspace-context/data.json' }));
+         setTimeout(() => process.exit(0), 650);`,
+      ],
+    },
+    customAdminApiHandler: async (method, endpoint, body) => {
+      if (endpoint === '/admin/task-orchestrator/worker/heartbeat') {
+        return { ok: true, state: { maxConcurrent: 2, paused: false, hardPaused: false }, signals: [] };
+      }
+      if (endpoint === '/admin/task-orchestrator/worker/claim') {
+        if (claimedOnce) return { ok: true, maxConcurrent: 2, claimed: [] };
+        claimedOnce = true;
+        return {
+          ok: true,
+          maxConcurrent: 2,
+          claimed: [
+            {
+              workItem: {
+                id: 'wi-prog-1',
+                projectId: 'proj-progress',
+                title: 'Verify Progress Report',
+                bodyMarkdown: 'Analyze workspace data and report progress.',
+              },
+              execution: { id: 'run-prog-1', fencingToken: 'fence-123' },
+              workspaceBootstrap: { workspaceName: 'Progress Workspace', installedAppKeys: [] },
+            },
+          ],
+        };
+      }
+      if (method === 'POST' && endpoint.endsWith('/progress')) {
+        progressEntries.push(body);
+        if (progressEntries.length >= 2) {
+          abortedOnConflict = true;
+          const err = new Error('Stale fencing token');
+          err.status = 409;
+          throw err;
+        }
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  await orch.start();
+  assert.equal(progressEntries.length >= 1, true);
+  assert.equal(progressEntries[0].fencingToken, 'fence-123');
+  assert.equal(progressEntries[0].entry.index, 1);
+  assert.equal(abortedOnConflict, true);
+});

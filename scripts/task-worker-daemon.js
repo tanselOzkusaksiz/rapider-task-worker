@@ -145,10 +145,25 @@ async function runBatchDrainCycle({
             sanitizeModelId(task.preferredModel) ||
             sanitizeModelId(defaultModel) ||
             readConfiguredTaskWorkerModel();
-          execFileSync(cliBin, ['--model', taskModel, '-p', prompt], {
-            cwd: WORKER_ROOT,
-            stdio: 'inherit',
-          });
+          execFileSync(
+            cliBin,
+            [
+              '--model',
+              taskModel,
+              '--mode',
+              'auto',
+              '--dangerously-skip-permissions',
+              '--disable-slash-commands',
+              '--add-dir',
+              WORKER_ROOT,
+              `-p`,
+              prompt,
+            ],
+            {
+              cwd: WORKER_ROOT,
+              stdio: 'inherit',
+            }
+          );
 
           progressedInBatch++;
           totalHandledInCycle++;

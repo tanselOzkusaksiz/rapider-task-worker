@@ -47,6 +47,10 @@
     "test": "node --test tests/*.test.js",
     "test:orchestrator": "node --test tests/isolated-orchestrator.test.js",
     "test:prepare": "node --test tests/workspace-repo-preparation.test.js",
+    "flutter:build:web": "cd flutter-app && flutter build web",
+    "flutter:web": "node flutter-app/web-server.js",
+    "test:flutter:web": "node tests/flutter-web-duo-playwright.js",
+    "macos:launchagent": "node scripts/install-macos-launchagent.js",
     "ubuntu:setup": "bash deploy/ubuntu-setup.sh"
   },
   "dependencies": {

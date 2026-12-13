@@ -101,6 +101,24 @@ class IsolatedTaskOrchestrator {
       Number(options.maxClaimLimit || process.env.MAX_CLAIM_LIMIT) || 0;
     this.pollIntervalSeconds =
       Number(options.pollIntervalSeconds || process.env.POLL_INTERVAL_SECONDS) || 10;
+    this.heartbeatIntervalMs =
+      Number(options.heartbeatIntervalMs || process.env.HEARTBEAT_INTERVAL_MS) || 15000;
+    this.progressIntervalMs =
+      Number(options.progressIntervalMs || process.env.PROGRESS_INTERVAL_MS) || 60000;
+    this.workerLabels = Array.isArray(options.workerLabels)
+      ? options.workerLabels
+      : process.env.ORCHESTRATOR_WORKER_LABELS
+        ? String(process.env.ORCHESTRATOR_WORKER_LABELS)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [
+            process.platform,
+            process.platform === 'darwin' ? 'macos' : 'linux',
+            'agy',
+            'node',
+            'handlebars',
+          ];
     this.sandboxRetentionCount =
       Number(options.sandboxRetentionCount || process.env.SANDBOX_RETENTION_COUNT) || 20;
     this.defaultModel =
@@ -139,9 +157,11 @@ class IsolatedTaskOrchestrator {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(
+      const err = new Error(
         data?.error?.message || data?.message || `Admin API ${method} ${endpointPath} failed (HTTP ${res.status})`
       );
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
@@ -317,6 +337,8 @@ class IsolatedTaskOrchestrator {
       pid: process.pid,
       activeCount: this.activeRuns.size,
       activeWorkItemIds: Array.from(this.activeRuns.keys()),
+      labels: this.workerLabels,
+      maxConcurrency: this.maxConcurrent,
       defaultModelObserved: this.defaultModel,
       startedAt: this.startedAt,
       status: statusOverride || (this.stopping ? 'draining' : 'online'),
@@ -370,16 +392,29 @@ class IsolatedTaskOrchestrator {
   async executeSingleClaimedTask(claimedEntry) {
     const { workItem, execution, workspaceBootstrap = {} } = claimedEntry;
     const runId = execution.id;
+    const fencingToken = execution.fencingToken || undefined;
     let leaseNonce = null;
+    let fencingAborted = false;
 
     const runTracker = {
       runId,
+      fencingToken,
       workItem,
       claimedAtMs: Date.now(),
       sandboxId: null,
       killFn: null,
     };
     this.activeRuns.set(workItem.id, runTracker);
+
+    const handleFencingError = async (err) => {
+      if (err && err.status === 409 && !fencingAborted) {
+        fencingAborted = true;
+        console.warn(`[TaskOrchestrator] Fencing conflict (409) on run ${runId}; stopping local sandbox.`);
+        if (runTracker.killFn) {
+          await runTracker.killFn().catch(() => {});
+        }
+      }
+    };
 
     try {
       // 1. Pre-execution Step 2 Security & Relevance Gate (fast-reject hostile/off-topic tasks)
@@ -460,6 +495,7 @@ class IsolatedTaskOrchestrator {
       // 2. Stage isolated multi-repo sandbox (master repos stay parked on `idle`!)
       await this.adminApi('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
         status: 'staging',
+        fencingToken,
         resolvedModel: taskModel,
         logTail: `[${new Date().toISOString()}] Staging isolated multi-repo sandbox for Workspace ${workspaceBootstrap.workspaceName || workItem.projectId} (model=${taskModel})...\n`,
       });
@@ -495,6 +531,7 @@ class IsolatedTaskOrchestrator {
 
       await this.adminApi('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
         status: 'running',
+        fencingToken,
         resolvedModel: taskModel,
         stagedRepos: manifest.stagedRepos.map((r) => ({
           mountRelPath: r.mountRelPath,
@@ -502,6 +539,13 @@ class IsolatedTaskOrchestrator {
           baseSha: r.baseSha,
         })),
       });
+
+      const progressSpoolPath = path.join(manifest.logsDir, 'progress-spool.json');
+      const spooledEntries = [];
+      const effectiveTimeoutMs =
+        typeof workItem.timeoutSeconds === 'number' && workItem.timeoutSeconds > 0
+          ? workItem.timeoutSeconds * 1000
+          : this.taskTimeoutMs;
 
       // 4. Execute inside OS Jail (`sandbox-exec` on macOS / `bwrap` on Linux)
       const execResult = await runInOsSandbox({
@@ -515,23 +559,46 @@ class IsolatedTaskOrchestrator {
         workspacesRoot: this.workspacesRoot,
         appsCloneRoot: this.appsCloneRoot,
         bareCacheRoot: this.bareCacheRoot,
-        timeoutMs: this.taskTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
+        progressIntervalMs: this.progressIntervalMs,
         onPid: async (pid, handle) => {
           runTracker.killFn = handle.kill;
           await this.adminApi('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
             workerPid: pid,
-          }).catch(() => {});
+            fencingToken,
+          }).catch(handleFencingError);
         },
         onLogTail: async (tail) => {
           await this.adminApi('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
             logTail: tail,
-          }).catch(() => {});
+            fencingToken,
+          }).catch(handleFencingError);
+        },
+        onProgressEntry: async (entry, tail) => {
+          spooledEntries.push(entry);
+          try {
+            fs.writeFileSync(progressSpoolPath, JSON.stringify(spooledEntries, null, 2), 'utf8');
+          } catch (_) {}
+          try {
+            await this.adminApi(
+              'POST',
+              `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}/progress`,
+              {
+                fencingToken,
+                logTail: tail,
+                entry,
+              }
+            );
+          } catch (err) {
+            await handleFencingError(err);
+          }
         },
       });
 
       // 5. Harvest git patches, deliverables, and task-outcome.json
       await this.adminApi('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
         status: 'harvesting',
+        fencingToken,
         exitCode: execResult.exitCode,
         conversationId: execResult.conversationId || undefined,
       });
@@ -573,9 +640,13 @@ class IsolatedTaskOrchestrator {
       }
 
       if (execResult.externallyKilled) {
-        const killedMsg = 'Terminated by Admin kill/hard-pause signal.';
+        if (fencingAborted) {
+          return;
+        }
+        const killedMsg = 'Terminated by Admin kill/stop/hard-pause signal.';
         await this.adminApiReliable('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
           status: 'killed',
+          fencingToken,
           exitCode: execResult.exitCode,
           logTail: execResult.logTail,
           errorReason: killedMsg,
@@ -583,7 +654,7 @@ class IsolatedTaskOrchestrator {
           workItemStatus: 'failed',
           workItemOutcome: killedMsg,
           needsAttention: true,
-        });
+        }).catch(() => {});
         try {
           recordTaskExecution({
             workItemId: workItem.id,
@@ -708,6 +779,7 @@ class IsolatedTaskOrchestrator {
 
       await this.adminApiReliable('PATCH', `/admin/task-orchestrator/worker/runs/${encodeURIComponent(runId)}`, {
         status: finalStatus,
+        fencingToken,
         taskCategory: outcome.taskCategory || 'general',
         resolvedModel: taskModel,
         exitCode: execResult.exitCode,
@@ -788,6 +860,7 @@ class IsolatedTaskOrchestrator {
       hostname: os.hostname(),
       platform: process.platform,
       requestedSlots: localAvailableSlots,
+      labels: this.workerLabels,
       ...(this.projectFilter ? { projectId: this.projectFilter } : {}),
     });
 
@@ -846,9 +919,20 @@ class IsolatedTaskOrchestrator {
       return;
     }
 
+    let bgHeartbeatTimer = null;
+    if (!this.customApiHandler) {
+      bgHeartbeatTimer = setInterval(() => {
+        this.sendHeartbeat().catch(() => {});
+      }, Math.max(5000, this.heartbeatIntervalMs));
+      if (typeof bgHeartbeatTimer.unref === 'function') {
+        bgHeartbeatTimer.unref();
+      }
+    }
+
     const handleShutdown = async (sig) => {
       if (this.stopping) return;
       this.stopping = true;
+      if (bgHeartbeatTimer) clearInterval(bgHeartbeatTimer);
       console.log(`\n[TaskOrchestrator] Received ${sig}; draining ${this.activeRuns.size} active task(s)...`);
       await this.sendHeartbeat('draining').catch(() => {});
       const pending = Array.from(this.activeRuns.values())
