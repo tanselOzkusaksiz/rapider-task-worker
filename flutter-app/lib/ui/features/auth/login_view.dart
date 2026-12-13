@@ -12,20 +12,11 @@ class LoginView extends StatefulWidget {
 
 class _LoginViewState extends State<LoginView> {
   final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _serverController;
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
 
   @override
-  void initState() {
-    super.initState();
-    _serverController =
-        TextEditingController(text: widget.sessionViewModel.serverUrl);
-  }
-
-  @override
   void dispose() {
-    _serverController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
@@ -34,7 +25,6 @@ class _LoginViewState extends State<LoginView> {
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     await widget.sessionViewModel.signIn(
-      serverUrl: _serverController.text,
       username: _emailController.text,
       password: _passwordController.text,
     );
@@ -129,20 +119,6 @@ class _LoginViewState extends State<LoginView> {
                               ),
                               const SizedBox(height: 16),
                             ],
-                            TextFormField(
-                              controller: _serverController,
-                              decoration: const InputDecoration(
-                                labelText: 'Rapider Server URL',
-                                hintText: 'http://localhost:8081',
-                                prefixIcon: Icon(Icons.dns_outlined),
-                              ),
-                              keyboardType: TextInputType.url,
-                              validator: (v) =>
-                                  (v == null || v.trim().isEmpty)
-                                      ? 'Server URL is required'
-                                      : null,
-                            ),
-                            const SizedBox(height: 14),
                             TextFormField(
                               controller: _emailController,
                               decoration: const InputDecoration(

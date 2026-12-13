@@ -25,10 +25,10 @@ flutter pub get
 flutter analyze
 flutter test
 
-# Native desktop & mobile targets
-flutter run -d macos
-flutter run -d ios
-flutter run -d android
+# Native desktop & mobile targets (uses env/default.env.json -> https://dev.api.rappider.com by default)
+flutter run -d macos --dart-define-from-file=env/default.env.json
+flutter run -d ios --dart-define-from-file=env/default.env.json
+flutter run -d android --dart-define-from-file=env/default.env.json
 
 # Web build, local proxy server, and Playwright Duo Open Landscape E2E
 cd ..
@@ -37,7 +37,9 @@ npm run flutter:web
 npm run test:flutter:web
 ```
 
-> **Platform Permissions & Networking:**
+> **Environment & Settings Configuration:**
+> - The login screen does **not** prompt for Server URL; it resolves from the saved in-app **Server URL Setting** (under **Alerts & Settings**), then `RAPIDER_SERVER_URL` / `RAPIDER_API_URL` (`--dart-define-from-file=env/default.env.json` or OS env), defaulting to `https://dev.api.rappider.com`.
+> - **Platform Permissions & Networking:**
 > - **macOS**: `macos/Runner/DebugProfile.entitlements` and `Release.entitlements` include `com.apple.security.network.client`, and `Info.plist` enables `NSAllowsLocalNetworking`.
 > - **iOS**: `ios/Runner/Info.plist` enables `NSAllowsLocalNetworking` for local/LAN `rapider-server` access.
 > - **Android**: `android/app/src/main/AndroidManifest.xml` grants `android.permission.INTERNET` and `android:usesCleartextTraffic="true"`.

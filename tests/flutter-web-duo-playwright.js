@@ -431,6 +431,10 @@ async function runPlaywrightDuoE2E() {
     // Wait for Flutter semantics DOM to render the Login form
     const emailInput = page.getByLabel('Admin Email / Username');
     await emailInput.waitFor({ state: 'visible', timeout: 25000 });
+    const serverFieldCount = await page.getByLabel('Rapider Server URL').count();
+    if (serverFieldCount !== 0) {
+      throw new Error('Login screen should not ask for Rapider Server URL');
+    }
     await emailInput.fill(backend.ephemeralEmail);
     await page.getByLabel('Password').fill(backend.ephemeralPassword);
     await page.getByRole('button', { name: /Sign In with Rapider Admin/i }).click();

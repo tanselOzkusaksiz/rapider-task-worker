@@ -1,5 +1,5 @@
-import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../config/app_environment.dart';
 import '../models/orchestrator_models.dart';
 import '../services/rapider_api_service.dart';
 
@@ -9,36 +9,35 @@ class TaskManagerRepository {
 
   final RapiderApiService _api;
 
-  static const _kServerUrlKey = 'rapider_server_url';
+  static const _kLegacyServerUrlKey = 'rapider_server_url';
+  static const _kCustomServerUrlKey = 'rapider_custom_server_url';
   static const _kTokenKey = 'rapider_admin_jwt';
   static const _kScopeKey = 'rapider_workspace_scope';
-  static String get defaultServerUrl {
-    if (kIsWeb) {
-      final origin = Uri.base.origin;
-      if (origin.isNotEmpty && origin != 'null' && !origin.startsWith('file:')) {
-        return '$origin/api';
-      }
-    }
-    return 'http://localhost:8081';
-  }
+  static String get defaultServerUrl => AppEnvironment.envServerUrl;
 
-  Future<({String serverUrl, String? token, String workspaceScope})>
+  Future<({String serverUrl, String? customServerUrl, String? token, String workspaceScope})>
       loadSessionPrefs() async {
     final prefs = await SharedPreferences.getInstance();
+    if (prefs.containsKey(_kLegacyServerUrlKey)) {
+      await prefs.remove(_kLegacyServerUrlKey);
+    }
+    final rawCustom = prefs.getString(_kCustomServerUrlKey);
+    final customUrl = (rawCustom != null && rawCustom.trim().isNotEmpty)
+        ? AppEnvironment.normalizeServerUrl(rawCustom)
+        : null;
     return (
-      serverUrl: prefs.getString(_kServerUrlKey) ?? defaultServerUrl,
+      serverUrl: customUrl ?? defaultServerUrl,
+      customServerUrl: customUrl,
       token: prefs.getString(_kTokenKey),
       workspaceScope: prefs.getString(_kScopeKey) ?? 'mine',
     );
   }
 
   Future<void> saveSessionPrefs({
-    required String serverUrl,
     String? token,
     String? workspaceScope,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kServerUrlKey, serverUrl);
     if (token == null) {
       await prefs.remove(_kTokenKey);
     } else {
@@ -47,6 +46,17 @@ class TaskManagerRepository {
     if (workspaceScope != null) {
       await prefs.setString(_kScopeKey, workspaceScope);
     }
+  }
+
+  Future<String> saveServerUrlSetting(String? customUrl) async {
+    final prefs = await SharedPreferences.getInstance();
+    final normalized = customUrl == null ? '' : AppEnvironment.normalizeServerUrl(customUrl);
+    if (normalized.isEmpty || normalized == defaultServerUrl) {
+      await prefs.remove(_kCustomServerUrlKey);
+      return defaultServerUrl;
+    }
+    await prefs.setString(_kCustomServerUrlKey, normalized);
+    return normalized;
   }
 
   Future<({String token, AdminProfile profile})> signIn({
@@ -59,7 +69,7 @@ class TaskManagerRepository {
       username: username,
       password: password,
     );
-    await saveSessionPrefs(serverUrl: serverUrl, token: res.token);
+    await saveSessionPrefs(token: res.token);
     return res;
   }
 

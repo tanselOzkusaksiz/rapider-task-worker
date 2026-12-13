@@ -6,13 +6,14 @@ import 'package:http/testing.dart';
 import 'package:rapider_task_manager/data/repositories/task_manager_repository.dart';
 import 'package:rapider_task_manager/data/services/rapider_api_service.dart';
 import 'package:rapider_task_manager/main.dart';
+import 'package:rapider_task_manager/ui/features/auth/login_view.dart';
+import 'package:rapider_task_manager/ui/view_models/app_session_view_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets('Responsive Task Manager renders Login, Queue, 1m AI History, and Artifacts',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({
-      'rapider_server_url': 'http://localhost:8081',
       'rapider_admin_jwt': 'mock-admin-jwt',
     });
 
@@ -403,5 +404,42 @@ void main() {
     );
     expect(details.workspaceName, 'Alpha CRM');
     expect(details.events.length, 1);
+  });
+
+  testWidgets('LoginView hides Server URL and defaults to https://dev.api.rappider.com or custom setting',
+      (WidgetTester tester) async {
+    expect(
+      TaskManagerRepository.defaultServerUrl,
+      'https://dev.api.rappider.com',
+    );
+
+    SharedPreferences.setMockInitialValues({
+      'rapider_server_url': 'http://localhost:8081',
+    });
+    final repo = TaskManagerRepository();
+    final prefs = await repo.loadSessionPrefs();
+    expect(prefs.serverUrl, 'https://dev.api.rappider.com');
+    expect(prefs.customServerUrl, isNull);
+
+    final customUrl = await repo.saveServerUrlSetting('https://staging.api.rappider.com/');
+    expect(customUrl, 'https://staging.api.rappider.com');
+    final prefsCustom = await repo.loadSessionPrefs();
+    expect(prefsCustom.serverUrl, 'https://staging.api.rappider.com');
+    expect(prefsCustom.customServerUrl, 'https://staging.api.rappider.com');
+
+    final resetUrl = await repo.saveServerUrlSetting(null);
+    expect(resetUrl, 'https://dev.api.rappider.com');
+
+    final sessionVm = AppSessionViewModel(repository: repo);
+    await sessionVm.initialize();
+    await tester.pumpWidget(
+      MaterialApp(home: LoginView(sessionViewModel: sessionVm)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Rapider Server URL'), findsNothing);
+    expect(find.text('Admin Email / Username'), findsOneWidget);
+    expect(find.text('Password'), findsOneWidget);
+    sessionVm.dispose();
   });
 }

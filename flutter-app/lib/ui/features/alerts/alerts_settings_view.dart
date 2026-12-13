@@ -12,6 +12,49 @@ class AlertsSettingsView extends StatelessWidget {
   final AppSessionViewModel sessionViewModel;
   final void Function(String workItemId) onOpenTask;
 
+  Future<void> _editServerUrlSetting(BuildContext context) async {
+    final controller = TextEditingController(text: sessionViewModel.serverUrl);
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Server URL Setting'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 320, maxWidth: 460),
+          child: TextField(
+            controller: controller,
+            decoration: const InputDecoration(
+              labelText: 'Rapider Server URL Override',
+              hintText: 'https://dev.api.rappider.com',
+              prefixIcon: Icon(Icons.dns_outlined),
+            ),
+            keyboardType: TextInputType.url,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await sessionViewModel.updateServerUrlSetting(null);
+              if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+            },
+            child: const Text('Reset to Default'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              await sessionViewModel.updateServerUrlSetting(controller.text);
+              if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -41,14 +84,25 @@ class AlertsSettingsView extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Server: ${sessionViewModel.serverUrl}',
+                        'Server: ${sessionViewModel.serverUrl} (${sessionViewModel.hasCustomServerUrl ? 'Custom Setting' : 'Environment Default'})',
                         style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                       ),
                       const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        onPressed: () => sessionViewModel.signOut(),
-                        icon: const Icon(Icons.logout),
-                        label: const Text('Sign Out'),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => _editServerUrlSetting(context),
+                            icon: const Icon(Icons.settings_ethernet),
+                            label: const Text('Server URL Setting'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => sessionViewModel.signOut(),
+                            icon: const Icon(Icons.logout),
+                            label: const Text('Sign Out'),
+                          ),
+                        ],
                       ),
                     ],
                   ),

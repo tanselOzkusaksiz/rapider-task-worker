@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import '../../config/app_environment.dart';
 import '../../data/models/orchestrator_models.dart';
 import '../../data/repositories/task_manager_repository.dart';
 import '../../data/services/rapider_api_service.dart';
@@ -12,6 +13,10 @@ class AppSessionViewModel extends ChangeNotifier {
 
   String _serverUrl = TaskManagerRepository.defaultServerUrl;
   String get serverUrl => _serverUrl;
+
+  String? _customServerUrl;
+  bool get hasCustomServerUrl =>
+      _customServerUrl != null && _customServerUrl!.isNotEmpty;
 
   String? _token;
   String? get token => _token;
@@ -44,6 +49,7 @@ class AppSessionViewModel extends ChangeNotifier {
     try {
       final prefs = await _repository.loadSessionPrefs();
       _serverUrl = prefs.serverUrl;
+      _customServerUrl = prefs.customServerUrl;
       if (prefs.token != null && prefs.token!.isNotEmpty) {
         try {
           _profile = await _repository.verifySession(
@@ -55,7 +61,7 @@ class AppSessionViewModel extends ChangeNotifier {
         } catch (_) {
           _token = null;
           _profile = null;
-          await _repository.saveSessionPrefs(serverUrl: _serverUrl, token: null);
+          await _repository.saveSessionPrefs(token: null);
         }
       }
     } finally {
@@ -65,23 +71,23 @@ class AppSessionViewModel extends ChangeNotifier {
   }
 
   Future<bool> signIn({
-    required String serverUrl,
     required String username,
     required String password,
+    String? serverUrl,
   }) async {
     _isSigningIn = true;
     _authError = null;
     _isForbidden = false;
     notifyListeners();
 
-    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final targetUrl = AppEnvironment.normalizeServerUrl(serverUrl ?? _serverUrl);
     try {
       final res = await _repository.signIn(
-        serverUrl: cleanUrl,
+        serverUrl: targetUrl,
         username: username.trim(),
         password: password,
       );
-      _serverUrl = cleanUrl;
+      _serverUrl = targetUrl;
       _token = res.token;
       _profile = res.profile;
       _registerCurrentDeviceSafe();
@@ -101,13 +107,36 @@ class AppSessionViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> updateServerUrlSetting(String? customUrl) async {
+    final previousUrl = _serverUrl;
+    final nextUrl = await _repository.saveServerUrlSetting(customUrl);
+    final normalizedCustom = customUrl == null
+        ? ''
+        : AppEnvironment.normalizeServerUrl(customUrl);
+    _customServerUrl =
+        (normalizedCustom.isEmpty || normalizedCustom == TaskManagerRepository.defaultServerUrl)
+            ? null
+            : normalizedCustom;
+    _serverUrl = nextUrl;
+
+    if (previousUrl != nextUrl && isAuthenticated) {
+      _outboxTimer?.cancel();
+      _outboxTimer = null;
+      _token = null;
+      _profile = null;
+      _outbox = const [];
+      await _repository.saveSessionPrefs(token: null);
+    }
+    notifyListeners();
+  }
+
   Future<void> signOut() async {
     _outboxTimer?.cancel();
     _outboxTimer = null;
     _token = null;
     _profile = null;
     _outbox = const [];
-    await _repository.saveSessionPrefs(serverUrl: _serverUrl, token: null);
+    await _repository.saveSessionPrefs(token: null);
     notifyListeners();
   }
 
