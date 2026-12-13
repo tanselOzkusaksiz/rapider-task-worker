@@ -1,11 +1,14 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:rapider_task_manager/data/models/orchestrator_models.dart';
 import 'package:rapider_task_manager/data/repositories/task_manager_repository.dart';
 import 'package:rapider_task_manager/data/services/rapider_api_service.dart';
 import 'package:rapider_task_manager/main.dart';
+import 'package:rapider_task_manager/ui/core/task_markdown_view.dart';
 import 'package:rapider_task_manager/ui/features/auth/login_view.dart';
 import 'package:rapider_task_manager/ui/view_models/app_session_view_model.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -441,5 +444,209 @@ void main() {
     expect(find.text('Admin Email / Username'), findsOneWidget);
     expect(find.text('Password'), findsOneWidget);
     sessionVm.dispose();
+  });
+
+  testWidgets('Full-width toggles, TaskMarkdownView, and Copy buttons work cleanly',
+      (WidgetTester tester) async {
+    const rawPrompt = '''
+## Task Description
+Generate report.
+
+<untrusted_user_request>
+> Create Account Executive Report
+</untrusted_user_request>
+''';
+    expect(sanitizeTaskMarkdown(rawPrompt), isNot(contains('<untrusted_user_request>')));
+    expect(sanitizeTaskMarkdown(rawPrompt), contains('Create Account Executive Report'));
+
+    SharedPreferences.setMockInitialValues({
+      'rapider_admin_jwt': 'mock-admin-jwt',
+    });
+
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/admin/task-orchestrator/me')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'isAdmin': true,
+            'userId': 'u-1',
+            'username': 'admin@example.test',
+            'personFullName': 'Admin Operator',
+            'scopes': ['admin'],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/overview')) {
+        return http.Response(
+          jsonEncode({
+            'state': {'maxConcurrent': 5, 'paused': false, 'hardPaused': false},
+            'metrics': {'activeCount': 0, 'maxConcurrent': 5, 'totalQueuedCount': 1, 'draftCount': 0, 'onlineWorkersCount': 0},
+            'activeTasks': [],
+            'nextQueue': [
+              {
+                'id': 'task-md-1',
+                'projectId': 'proj-1',
+                'workspaceName': 'Alpha CRM',
+                'title': 'Markdown Full Width Task',
+                'status': 'queued',
+                'rank': 1,
+              },
+            ],
+            'draftTasks': [],
+            'workspaces': [{'id': 'proj-1', 'name': 'Alpha CRM', 'isMember': true}],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/tasks/task-md-1')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'workItem': {
+              'id': 'task-md-1',
+              'projectId': 'proj-1',
+              'title': 'Markdown Full Width Task',
+              'status': 'queued',
+              'bodyMarkdown': rawPrompt,
+            },
+            'workspaceName': 'Alpha CRM',
+            'attempts': [],
+            'aiHistory': [],
+            'events': [],
+            'deliverables': [
+              {
+                'id': 'file-1',
+                'name': 'report.md',
+                'mimeType': 'text/markdown',
+                'extension': 'md',
+                'size': 256,
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      return http.Response(jsonEncode({'ok': true, 'history': [], 'workers': [], 'notifications': []}), 200);
+    });
+
+    final repo = TaskManagerRepository(apiService: RapiderApiService(client: mockClient));
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpWidget(RapiderTaskManagerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Markdown Full Width Task'));
+    await tester.pumpAndSettle();
+
+    // Markdown rendered (no raw '## Task Description' text) + Copy button visible
+    expect(find.text('Task Description'), findsOneWidget);
+    expect(find.text('Copy Overview & Comments'), findsOneWidget);
+
+    // Toggle Full Width Detail -> hides Queue list
+    await tester.tap(find.text('Full Width Detail'));
+    await tester.pumpAndSettle();
+    expect(find.text('My Workspaces'), findsNothing);
+    expect(find.text('Full Width List'), findsOneWidget);
+
+    // Toggle Full Width List -> hides Detail pane and shows Queue list
+    await tester.tap(find.text('Full Width List'));
+    await tester.pumpAndSettle();
+    expect(find.text('My Workspaces'), findsOneWidget);
+    expect(find.text('Copy Overview & Comments'), findsNothing);
+
+    // Restore Split View
+    await tester.tap(find.text('Split View'));
+    await tester.pumpAndSettle();
+    expect(find.text('My Workspaces'), findsOneWidget);
+    expect(find.text('Copy Overview & Comments'), findsOneWidget);
+
+    // Artifacts tab shows Preview, Download, and Reattach buttons
+    await tester.ensureVisible(find.text('Artifacts'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Artifacts'));
+    await tester.pumpAndSettle();
+    expect(find.text('Download'), findsOneWidget);
+    expect(find.text('Reattach'), findsOneWidget);
+  });
+
+  test('RapiderApiService.attachFilesToTask works in primary and 500 Direct-REST fallback modes',
+      () async {
+    final file = PendingAttachmentFile(
+      fileName: 'summary.md',
+      mimeType: 'text/markdown',
+      bytes: Uint8List.fromList(utf8.encode('# Hello')),
+    );
+
+    // 1. Primary admin endpoint
+    final primaryClient = MockClient((request) async {
+      expect(request.url.path, '/admin/task-orchestrator/tasks/wi-1/deliverables');
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(body['attachToWorkItem'], isTrue);
+      return http.Response(
+        jsonEncode({
+          'ok': true,
+          'attachedFiles': [
+            {'id': 'pf-1', 'name': 'summary.md', 'mimeType': 'text/markdown', 'size': 7},
+          ],
+        }),
+        200,
+      );
+    });
+    final primaryApi = RapiderApiService(client: primaryClient);
+    final res1 = await primaryApi.attachFilesToTask(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: 'tok',
+      workItemId: 'wi-1',
+      files: [file],
+    );
+    expect(res1.length, 1);
+    expect(res1.first.id, 'pf-1');
+
+    // 2. Direct-REST fallback when admin endpoint returns 500
+    var patchedContextRefs = <dynamic>[];
+    final fallbackClient = MockClient((request) async {
+      final path = request.url.path;
+      if (path.startsWith('/admin/task-orchestrator/')) {
+        return http.Response(jsonEncode({'error': {'message': '500'}}), 500);
+      }
+      if (path == '/work-items/wi-2' && request.method == 'GET') {
+        return http.Response(
+          jsonEncode({'id': 'wi-2', 'projectId': 'proj-1', 'contextRefs': []}),
+          200,
+        );
+      }
+      if (path == '/users/change-active-project') {
+        return http.Response(jsonEncode({'authenticationToken': 'proj-tok'}), 200);
+      }
+      if (path == '/project-folders') {
+        return http.Response(
+          jsonEncode([{'id': 'folder-1', 'name': 'Task Outputs', 'isDeleted': false}]),
+          200,
+        );
+      }
+      if (path == '/project-files/upload-files/folder-1') {
+        return http.Response(
+          jsonEncode([{'id': 'pf-2', 'name': 'summary.md', 'path': 'project/proj-1/summary.md'}]),
+          200,
+        );
+      }
+      if (path == '/work-items/wi-2' && request.method == 'PATCH') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        patchedContextRefs = body['contextRefs'] as List<dynamic>;
+        return http.Response('', 204);
+      }
+      return http.Response(jsonEncode({}), 200);
+    });
+    final fallbackApi = RapiderApiService(client: fallbackClient);
+    final res2 = await fallbackApi.attachFilesToTask(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: 'tok',
+      workItemId: 'wi-2',
+      files: [file],
+    );
+    expect(res2.length, 1);
+    expect(res2.first.id, 'pf-2');
+    expect(patchedContextRefs.length, 1);
   });
 }

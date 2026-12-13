@@ -136,6 +136,26 @@ class TaskDetailViewModel extends ChangeNotifier {
     return content;
   }
 
+  Future<List<TaskArtifact>> attachFilesToCurrentTask(
+    List<PendingAttachmentFile> files,
+  ) async {
+    if (_serverUrl == null ||
+        _token == null ||
+        _selectedWorkItemId == null ||
+        files.isEmpty) {
+      return const [];
+    }
+    final attached = await _repository.attachFilesToTask(
+      serverUrl: _serverUrl!,
+      token: _token!,
+      workItemId: _selectedWorkItemId!,
+      files: files,
+      projectId: _detail?.workItem.projectId,
+    );
+    await refresh(silent: true);
+    return attached;
+  }
+
   Future<String> loadExecutionLog(String type, {bool forceRefresh = false}) async {
     final key = '${_selectedAttemptId ?? 'latest'}:$type';
     if (!forceRefresh && _logCache.containsKey(key)) {

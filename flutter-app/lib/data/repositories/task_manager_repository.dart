@@ -225,6 +225,21 @@ class TaskManagerRepository {
         fileId: fileId,
       );
 
+  Future<List<TaskArtifact>> attachFilesToTask({
+    required String serverUrl,
+    required String token,
+    required String workItemId,
+    required List<PendingAttachmentFile> files,
+    String? projectId,
+  }) =>
+      _api.attachFilesToTask(
+        serverUrl: serverUrl,
+        token: token,
+        workItemId: workItemId,
+        files: files,
+        projectId: projectId,
+      );
+
   Future<List<WorkerNode>> getWorkers({
     required String serverUrl,
     required String token,

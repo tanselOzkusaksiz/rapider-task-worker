@@ -18,6 +18,21 @@ class QueueDashboardViewModel extends ChangeNotifier {
   List<TaskItem> _history = const [];
   List<TaskItem> get history => _history;
 
+  List<TaskItem> get allKnownTasks {
+    final map = <String, TaskItem>{};
+    for (final list in [
+      _overview?.activeTasks ?? const <TaskItem>[],
+      _overview?.nextQueue ?? const <TaskItem>[],
+      _overview?.draftTasks ?? const <TaskItem>[],
+      _history,
+    ]) {
+      for (final t in list) {
+        if (t.id.isNotEmpty) map.putIfAbsent(t.id, () => t);
+      }
+    }
+    return map.values.toList();
+  }
+
   String _workspaceScope = 'mine';
   String get workspaceScope => _workspaceScope;
 
@@ -135,7 +150,6 @@ class QueueDashboardViewModel extends ChangeNotifier {
     _selectedProjectId = null;
     if (_serverUrl != null) {
       _repository.saveSessionPrefs(
-        serverUrl: _serverUrl!,
         token: _token,
         workspaceScope: scope,
       );
@@ -185,6 +199,24 @@ class QueueDashboardViewModel extends ChangeNotifier {
     );
     await refresh(silent: true);
     return created;
+  }
+
+  Future<List<TaskArtifact>> attachFilesToTask({
+    required String workItemId,
+    required List<PendingAttachmentFile> files,
+    String? projectId,
+  }) async {
+    if (_serverUrl == null || _token == null || files.isEmpty) return const [];
+    final attached = await _repository.attachFilesToTask(
+      serverUrl: _serverUrl!,
+      token: _token!,
+      workItemId: workItemId,
+      files: files,
+      projectId: projectId,
+    );
+    await refresh(silent: true);
+    onTaskMutated?.call(workItemId);
+    return attached;
   }
 
   Future<void> controlTask(String workItemId, String action) async {

@@ -10,12 +10,18 @@ class QueueView extends StatefulWidget {
     required this.selectedTaskId,
     required this.onSelectTask,
     required this.onCreateTask,
+    this.canToggleFullList = false,
+    this.isFullList = false,
+    this.onToggleFullList,
   });
 
   final QueueDashboardViewModel viewModel;
   final String? selectedTaskId;
   final void Function(String workItemId) onSelectTask;
   final VoidCallback onCreateTask;
+  final bool canToggleFullList;
+  final bool isFullList;
+  final VoidCallback? onToggleFullList;
 
   @override
   State<QueueView> createState() => _QueueViewState();
@@ -116,7 +122,7 @@ class _QueueViewState extends State<QueueView> {
                       onChanged: viewModel.setSelectedProjectId,
                     ),
                   ),
-                  SizedBox(
+                    SizedBox(
                     width: 220,
                     child: TextField(
                       controller: _searchController,
@@ -128,6 +134,19 @@ class _QueueViewState extends State<QueueView> {
                       onChanged: viewModel.setSearchQuery,
                     ),
                   ),
+                  if (widget.canToggleFullList)
+                    OutlinedButton.icon(
+                      onPressed: widget.onToggleFullList,
+                      icon: Icon(
+                        widget.isFullList
+                            ? Icons.vertical_split_outlined
+                            : Icons.open_in_full,
+                        size: 15,
+                      ),
+                      label: Text(
+                        widget.isFullList ? 'Split View' : 'Full Width List',
+                      ),
+                    ),
                 ],
               ),
 

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
 import '../models/orchestrator_models.dart';
 
 class RapiderApiException implements Exception {
@@ -892,6 +893,233 @@ class RapiderApiService {
         contentBase64: base64Encode(bytes),
         textContent: textContent,
       );
+    }
+  }
+
+  Future<String> _ensureWorkspaceTaskOutputsFolder({
+    required String serverUrl,
+    required String projectToken,
+  }) async {
+    final folders = await _fetchListJson(
+      serverUrl,
+      '/project-folders',
+      token: projectToken,
+    );
+    for (final f in folders) {
+      if (f['isDeleted'] == true) continue;
+      final name = (f['name'] ?? '').toString().trim().toLowerCase();
+      final id = f['id']?.toString();
+      if (name == 'task outputs' && id != null && id.isNotEmpty) {
+        return id;
+      }
+    }
+
+    String? rootId;
+    for (final f in folders) {
+      final parent = f['parentFolderId']?.toString();
+      final id = f['id']?.toString();
+      if ((parent == null || parent.isEmpty) && id != null && id.isNotEmpty) {
+        rootId = id;
+        break;
+      }
+    }
+    rootId ??= folders
+        .map((f) => f['id']?.toString())
+        .where((id) => id != null && id.isNotEmpty)
+        .firstOrNull;
+
+    if (rootId == null || rootId.isEmpty) {
+      final rootRes = await _requestJson(
+        'GET',
+        serverUrl,
+        '/project-folders/get-root-folder',
+        token: projectToken,
+      );
+      rootId = rootRes['id']?.toString();
+    }
+    if (rootId == null || rootId.isEmpty) {
+      throw RapiderApiException(
+        'Workspace has no root ProjectFolder available for attaching files.',
+      );
+    }
+
+    try {
+      final created = await _requestJson(
+        'POST',
+        serverUrl,
+        '/project-folders',
+        token: projectToken,
+        body: {
+          'name': 'Task Outputs',
+          'parentFolderId': rootId,
+          'isPublic': false,
+        },
+      );
+      final createdId = created['id']?.toString();
+      if (createdId != null && createdId.isNotEmpty) return createdId;
+    } catch (_) {}
+    return rootId;
+  }
+
+  Future<List<TaskArtifact>> attachFilesToTask({
+    required String serverUrl,
+    required String token,
+    required String workItemId,
+    required List<PendingAttachmentFile> files,
+    String? projectId,
+  }) async {
+    if (files.isEmpty) return const [];
+    try {
+      final json = await _requestJson(
+        'POST',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/deliverables',
+        token: token,
+        body: {
+          'attachToWorkItem': true,
+          if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+          'files': files
+              .map(
+                (f) => {
+                  'fileName': f.fileName,
+                  'mimeType': f.mimeType,
+                  'contentBase64': f.contentBase64,
+                },
+              )
+              .toList(),
+        },
+      );
+      return (json['attachedFiles'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TaskArtifact.fromJson)
+          .toList();
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final wi = await _requestJson(
+        'GET',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+      );
+      final targetProjectId = (wi['projectId'] ?? projectId ?? '').toString();
+      if (targetProjectId.isEmpty) {
+        throw RapiderApiException('Unable to resolve target Workspace for attachment.');
+      }
+      final projectToken = await _acquireProjectScopedToken(
+        serverUrl: serverUrl,
+        token: token,
+        projectId: targetProjectId,
+      );
+      final folderId = await _ensureWorkspaceTaskOutputsFolder(
+        serverUrl: serverUrl,
+        projectToken: projectToken,
+      );
+
+      final uri = _buildUri(
+        serverUrl,
+        '/project-files/upload-files/${Uri.encodeComponent(folderId)}',
+      );
+      final req = http.MultipartRequest('POST', uri);
+      req.headers['Authorization'] = projectToken;
+      req.headers['Accept'] = 'application/json';
+      final titles = <String>[];
+      final metadata = <List<Map<String, String>>>[];
+      for (final f in files) {
+        req.files.add(
+          http.MultipartFile.fromBytes(
+            'files',
+            f.bytes,
+            filename: f.fileName,
+            contentType: MediaType.parse(f.mimeType),
+          ),
+        );
+        titles.add(f.fileName);
+        metadata.add([
+          {'key': 'workItemId', 'value': workItemId},
+          {'key': 'generatedBy', 'value': 'task-manager'},
+        ]);
+      }
+      req.fields['content'] = jsonEncode({
+        'titles': titles,
+        'metadata': metadata,
+      });
+
+      final streamed = await _client.send(req);
+      final uploadRes = await http.Response.fromStream(streamed);
+      if (uploadRes.statusCode < 200 || uploadRes.statusCode >= 300) {
+        throw RapiderApiException(
+          'Failed to upload attachment(s) (HTTP ${uploadRes.statusCode}).',
+          statusCode: uploadRes.statusCode,
+        );
+      }
+
+      final decodedUpload = jsonDecode(uploadRes.body);
+      final uploadedList = decodedUpload is List
+          ? decodedUpload.whereType<Map<String, dynamic>>().toList()
+          : decodedUpload is Map<String, dynamic>
+              ? [decodedUpload]
+              : <Map<String, dynamic>>[];
+
+      final newRefs = <Map<String, dynamic>>[];
+      for (var i = 0; i < files.length; i++) {
+        final f = files[i];
+        final pf = i < uploadedList.length ? uploadedList[i] : const <String, dynamic>{};
+        final pfId = pf['id']?.toString();
+        final ext = f.fileName.contains('.')
+            ? f.fileName.split('.').last.toLowerCase()
+            : '';
+        newRefs.add({
+          'type': 'projectFile',
+          'role': 'deliverable',
+          if (pfId != null && pfId.isNotEmpty) 'id': pfId,
+          if (pfId != null && pfId.isNotEmpty) 'fileId': pfId,
+          'name': (pf['name'] ?? pf['title'] ?? f.fileName).toString(),
+          if (ext.isNotEmpty) 'extension': ext,
+          'mimeType': f.mimeType,
+          if (pf['path'] != null) 'path': pf['path'],
+          'size': f.size,
+        });
+      }
+
+      final existingRefs = (wi['contextRefs'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList();
+      final merged = <Map<String, dynamic>>[];
+      final seenKeys = <String>{};
+      for (final ref in [...existingRefs, ...newRefs]) {
+        final key = (ref['id'] ?? ref['fileId'] ?? ref['path'] ?? ref['name'] ?? '')
+            .toString();
+        if (key.isEmpty || seenKeys.add(key)) {
+          merged.add(ref);
+        }
+      }
+
+      await _requestJson(
+        'PATCH',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+        body: {'contextRefs': merged},
+      );
+
+      try {
+        await _requestJson(
+          'POST',
+          serverUrl,
+          '/work-item-events',
+          token: projectToken,
+          body: {
+            'workItemId': workItemId,
+            'eventType': 'deliverables_attached',
+            'data': {
+              'attachedFiles': newRefs,
+              'actorName': 'Task Manager',
+            },
+          },
+        );
+      } catch (_) {}
+
+      return newRefs.map(TaskArtifact.fromJson).toList();
     }
   }
 

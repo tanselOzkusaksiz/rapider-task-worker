@@ -8,11 +8,17 @@ class HistoryView extends StatelessWidget {
     required this.viewModel,
     required this.selectedTaskId,
     required this.onSelectTask,
+    this.canToggleFullList = false,
+    this.isFullList = false,
+    this.onToggleFullList,
   });
 
   final QueueDashboardViewModel viewModel;
   final String? selectedTaskId;
   final void Function(String workItemId) onSelectTask;
+  final bool canToggleFullList;
+  final bool isFullList;
+  final VoidCallback? onToggleFullList;
 
   @override
   Widget build(BuildContext context) {
@@ -25,13 +31,32 @@ class HistoryView extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              TextField(
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: 'Filter history by title, status, or workspace...',
-                  prefixIcon: Icon(Icons.search, size: 18),
-                ),
-                onChanged: viewModel.setSearchQuery,
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        hintText: 'Filter history by title, status, or workspace...',
+                        prefixIcon: Icon(Icons.search, size: 18),
+                      ),
+                      onChanged: viewModel.setSearchQuery,
+                    ),
+                  ),
+                  if (canToggleFullList) ...[
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: onToggleFullList,
+                      icon: Icon(
+                        isFullList
+                            ? Icons.vertical_split_outlined
+                            : Icons.open_in_full,
+                        size: 15,
+                      ),
+                      label: Text(isFullList ? 'Split View' : 'Full Width List'),
+                    ),
+                  ],
+                ],
               ),
               const SizedBox(height: 12),
               if (history.isEmpty)

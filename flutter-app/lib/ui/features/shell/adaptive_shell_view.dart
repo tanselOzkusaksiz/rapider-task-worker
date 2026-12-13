@@ -11,6 +11,8 @@ import '../queue/queue_view.dart';
 import '../task_detail/task_detail_view.dart';
 import '../workers/worker_fleet_view.dart';
 
+enum SplitPaneLayoutMode { split, fullList, fullDetail }
+
 class AdaptiveShellView extends StatefulWidget {
   const AdaptiveShellView({
     super.key,
@@ -31,9 +33,18 @@ class AdaptiveShellView extends StatefulWidget {
 
 class _AdaptiveShellViewState extends State<AdaptiveShellView> {
   int _navIndex = 0;
+  SplitPaneLayoutMode _paneMode = SplitPaneLayoutMode.split;
 
   void _openTask(String workItemId, double maxWidth) {
     widget.detailViewModel.selectTask(workItemId);
+    if (maxWidth >= 820) {
+      setState(() {
+        if (_navIndex == 3) _navIndex = 0;
+        if (_paneMode == SplitPaneLayoutMode.fullList) {
+          _paneMode = SplitPaneLayoutMode.split;
+        }
+      });
+    }
     if (maxWidth < 650) {
       Navigator.of(context).push(
         MaterialPageRoute<void>(
@@ -100,11 +111,29 @@ class _AdaptiveShellViewState extends State<AdaptiveShellView> {
                   selectedTaskId: widget.detailViewModel.selectedWorkItemId,
                   onSelectTask: (id) => _openTask(id, maxWidth),
                   onCreateTask: _openNewTaskDialog,
+                  canToggleFullList: isSplitDetail,
+                  isFullList: _paneMode == SplitPaneLayoutMode.fullList,
+                  onToggleFullList: () {
+                    setState(() {
+                      _paneMode = _paneMode == SplitPaneLayoutMode.fullList
+                          ? SplitPaneLayoutMode.split
+                          : SplitPaneLayoutMode.fullList;
+                    });
+                  },
                 ),
                 HistoryView(
                   viewModel: widget.dashboardViewModel,
                   selectedTaskId: widget.detailViewModel.selectedWorkItemId,
                   onSelectTask: (id) => _openTask(id, maxWidth),
+                  canToggleFullList: isSplitDetail,
+                  isFullList: _paneMode == SplitPaneLayoutMode.fullList,
+                  onToggleFullList: () {
+                    setState(() {
+                      _paneMode = _paneMode == SplitPaneLayoutMode.fullList
+                          ? SplitPaneLayoutMode.split
+                          : SplitPaneLayoutMode.fullList;
+                    });
+                  },
                 ),
                 WorkerFleetView(viewModel: widget.workerFleetViewModel),
                 AlertsSettingsView(
@@ -243,18 +272,39 @@ class _AdaptiveShellViewState extends State<AdaptiveShellView> {
                           ],
                         ),
                         const VerticalDivider(width: 1),
-                        Expanded(flex: 5, child: bodyContent),
+                        if (_paneMode != SplitPaneLayoutMode.fullDetail)
+                          Expanded(flex: 5, child: bodyContent),
                         if (isSplitDetail &&
-                            (isWideDesktop ||
+                            _paneMode != SplitPaneLayoutMode.fullList &&
+                            (_paneMode == SplitPaneLayoutMode.fullDetail ||
+                                isWideDesktop ||
                                 widget.detailViewModel.selectedWorkItemId != null)) ...[
-                          const VerticalDivider(width: 1),
+                          if (_paneMode != SplitPaneLayoutMode.fullDetail)
+                            const VerticalDivider(width: 1),
                           Expanded(
                             flex: 5,
                             child: TaskDetailView(
                               detailViewModel: widget.detailViewModel,
                               dashboardViewModel: widget.dashboardViewModel,
                               showCloseButton: !isWideDesktop,
-                              onClose: widget.detailViewModel.clearSelection,
+                              onClose: () {
+                                if (_paneMode == SplitPaneLayoutMode.fullDetail) {
+                                  setState(() => _paneMode = SplitPaneLayoutMode.split);
+                                }
+                                widget.detailViewModel.clearSelection();
+                              },
+                              canToggleFullDetail: isSplitDetail,
+                              isFullDetail: _paneMode == SplitPaneLayoutMode.fullDetail,
+                              onToggleFullDetail: () {
+                                setState(() {
+                                  _paneMode = _paneMode == SplitPaneLayoutMode.fullDetail
+                                      ? SplitPaneLayoutMode.split
+                                      : SplitPaneLayoutMode.fullDetail;
+                                });
+                              },
+                              onShowFullList: () {
+                                setState(() => _paneMode = SplitPaneLayoutMode.fullList);
+                              },
                             ),
                           ),
                         ],

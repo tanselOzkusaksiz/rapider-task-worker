@@ -1,19 +1,33 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../../../data/models/orchestrator_models.dart';
 import '../../view_models/queue_dashboard_view_model.dart';
 
 class NewTaskDialog extends StatefulWidget {
-  const NewTaskDialog({super.key, required this.dashboardViewModel});
+  const NewTaskDialog({
+    super.key,
+    required this.dashboardViewModel,
+    this.initialProjectId,
+    this.initialAttachments = const [],
+  });
 
   final QueueDashboardViewModel dashboardViewModel;
+  final String? initialProjectId;
+  final List<PendingAttachmentFile> initialAttachments;
 
   static Future<TaskItem?> show(
     BuildContext context,
-    QueueDashboardViewModel dashboardViewModel,
-  ) {
+    QueueDashboardViewModel dashboardViewModel, {
+    String? initialProjectId,
+    List<PendingAttachmentFile> initialAttachments = const [],
+  }) {
     return showDialog<TaskItem?>(
       context: context,
-      builder: (_) => NewTaskDialog(dashboardViewModel: dashboardViewModel),
+      builder: (_) => NewTaskDialog(
+        dashboardViewModel: dashboardViewModel,
+        initialProjectId: initialProjectId,
+        initialAttachments: initialAttachments,
+      ),
     );
   }
 
@@ -35,16 +49,19 @@ class _NewTaskDialogState extends State<NewTaskDialog> {
   bool _showAllWorkspaces = false;
   bool _submitting = false;
   String? _error;
+  late final List<PendingAttachmentFile> _attachments = [
+    ...widget.initialAttachments,
+  ];
 
   @override
   void initState() {
     super.initState();
     _showAllWorkspaces = widget.dashboardViewModel.workspaceScope == 'all';
     final candidates = _workspaceOptions;
-    final currentFilter = widget.dashboardViewModel.selectedProjectId;
-    if (currentFilter != null &&
-        candidates.any((w) => w.id == currentFilter)) {
-      _selectedProjectId = currentFilter;
+    final preferred = widget.initialProjectId ??
+        widget.dashboardViewModel.selectedProjectId;
+    if (preferred != null && candidates.any((w) => w.id == preferred)) {
+      _selectedProjectId = preferred;
     } else if (candidates.isNotEmpty) {
       _selectedProjectId = candidates.first.id;
     }
@@ -93,12 +110,40 @@ class _NewTaskDialogState extends State<NewTaskDialog> {
         preferredModel: _selectedModel,
         requiredLabels: labels,
       );
+      if (_attachments.isNotEmpty && created != null) {
+        await widget.dashboardViewModel.attachFilesToTask(
+          workItemId: created.id,
+          files: _attachments,
+          projectId: _selectedProjectId,
+        );
+      }
       if (mounted) Navigator.of(context).pop(created);
     } catch (err) {
       if (mounted) setState(() => _error = err.toString());
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
+  }
+
+  Future<void> _pickAttachmentFiles() async {
+    final result = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
+      withData: true,
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      for (final file in result.files) {
+        final bytes = file.bytes;
+        if (bytes == null) continue;
+        _attachments.add(
+          PendingAttachmentFile(
+            fileName: file.name,
+            mimeType: guessMimeTypeFromFileName(file.name),
+            bytes: bytes,
+          ),
+        );
+      }
+    });
   }
 
   @override
@@ -281,6 +326,47 @@ class _NewTaskDialogState extends State<NewTaskDialog> {
                   value: _startImmediately,
                   onChanged: (v) => setState(() => _startImmediately = v),
                 ),
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Attachments (${_attachments.length})',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _submitting ? null : _pickAttachmentFiles,
+                      icon: const Icon(Icons.attach_file, size: 15),
+                      label: const Text('Attach File'),
+                    ),
+                  ],
+                ),
+                if (_attachments.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _attachments
+                        .asMap()
+                        .entries
+                        .map(
+                          (entry) => InputChip(
+                            avatar: const Icon(Icons.insert_drive_file_outlined, size: 15),
+                            label: Text(
+                              entry.value.fileName,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            onDeleted: _submitting
+                                ? null
+                                : () => setState(() => _attachments.removeAt(entry.key)),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
               ],
             ),
           ),

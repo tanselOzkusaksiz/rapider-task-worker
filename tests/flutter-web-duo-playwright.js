@@ -252,14 +252,25 @@ async function startInMemoryRapiderBackend() {
           )
         );
       }
-      const deliverableMatch = pathname.match(/^\/admin\/task-orchestrator\/tasks\/([^/]+)\/deliverables\/([^/]+)\/content$/);
-      if (deliverableMatch && method === 'GET') {
+      const deliverableContentMatch = pathname.match(/^\/admin\/task-orchestrator\/tasks\/([^/]+)\/deliverables\/([^/]+)\/content$/);
+      if (deliverableContentMatch && method === 'GET') {
         return sendJson(
           res,
           200,
           await ctrl.getTaskDeliverableContent(
-            decodeURIComponent(deliverableMatch[1]),
-            decodeURIComponent(deliverableMatch[2])
+            decodeURIComponent(deliverableContentMatch[1]),
+            decodeURIComponent(deliverableContentMatch[2])
+          )
+        );
+      }
+      const uploadDeliverablesMatch = pathname.match(/^\/admin\/task-orchestrator\/tasks\/([^/]+)\/deliverables$/);
+      if (uploadDeliverablesMatch && method === 'POST') {
+        return sendJson(
+          res,
+          200,
+          await ctrl.uploadTaskDeliverables(
+            decodeURIComponent(uploadDeliverablesMatch[1]),
+            await readJsonBody(req)
           )
         );
       }
@@ -508,7 +519,7 @@ async function runPlaywrightDuoE2E() {
     await page.waitForTimeout(450);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '04-duo-ai-history.png') });
 
-    // Inspect Overview & Comments tab (live AI Progress History comment)
+    // Inspect Overview & Comments tab (live AI Progress History comment + Copy button)
     await page.getByRole('tab', { name: /Overview & Comments/i }).click();
     await page.waitForTimeout(450);
     await page
@@ -516,8 +527,16 @@ async function runPlaywrightDuoE2E() {
       .or(page.locator('[aria-label*="AI Progress History (Live)"]'))
       .first()
       .waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByRole('button', { name: 'Copy Overview & Comments' }).click();
 
-    // Inspect Artifacts tab & Preview duo-report.md
+    // Test Full Width Detail <-> Split View <-> Full Width List <-> Split View
+    await page.getByRole('button', { name: 'Full Width Detail' }).click();
+    await page.getByRole('button', { name: 'Split View' }).waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByRole('button', { name: 'Full Width List' }).click();
+    await page.getByRole('button', { name: 'Split View' }).waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByRole('button', { name: 'Split View' }).click();
+
+    // Inspect Artifacts tab: Preview, Download, and Reattach duo-report.md to a new task
     await page.getByRole('tab', { name: /Artifacts/i }).click();
     await page.waitForTimeout(450);
     await page.getByRole('button', { name: 'Preview' }).first().waitFor({ state: 'visible', timeout: 15000 });
@@ -530,6 +549,37 @@ async function runPlaywrightDuoE2E() {
     await page.waitForTimeout(450);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '05-duo-artifact-preview.png') });
     await page.getByRole('button', { name: 'Close' }).click();
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 10000 }),
+      page.getByRole('button', { name: 'Download' }).first().click(),
+    ]);
+    assert.equal(download.suggestedFilename(), 'duo-report.md');
+
+    await page.getByRole('button', { name: 'Reattach' }).first().click();
+    await page.getByRole('button', { name: /New Task with Artifact/i }).click();
+    await page.getByText('New Isolated Workspace Task').waitFor({ state: 'visible', timeout: 8000 });
+    await page.waitForTimeout(250);
+    const reattachTitle = page.getByLabel('Task Title *');
+    await reattachTitle.click();
+    await page.waitForTimeout(100);
+    await page.keyboard.type('Follow-up Reattached Task');
+    const reattachStartSwitch = page.getByRole('switch', { name: /Start Immediately/i });
+    await reattachStartSwitch.scrollIntoViewIfNeeded();
+    await reattachStartSwitch.click(); // Save as Draft
+    await page.getByRole('button', { name: 'Save Draft' }).click();
+    await page.waitForTimeout(600);
+    await page.getByRole('tab', { name: /Artifacts/i }).click();
+    await page.waitForTimeout(450);
+    await page
+      .getByText('duo-report.md')
+      .or(page.locator('[aria-label*="duo-report.md"]'))
+      .first()
+      .waitFor({ state: 'visible', timeout: 10000 });
+
+    // Select original running task again before Stop verification
+    await taskCardLoc.click();
+    await page.waitForTimeout(300);
 
     // 4. Stop Task while running
     await page.getByRole('button', { name: 'Stop' }).first().click();

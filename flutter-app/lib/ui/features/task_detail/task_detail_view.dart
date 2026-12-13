@@ -1,10 +1,15 @@
 import 'dart:convert';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../data/models/orchestrator_models.dart';
+import '../../../utils/artifact_downloader.dart';
 import '../../core/app_theme.dart';
+import '../../core/task_markdown_view.dart';
 import '../../view_models/queue_dashboard_view_model.dart';
 import '../../view_models/task_detail_view_model.dart';
+import 'reattach_artifact_dialog.dart';
 
 class TaskDetailView extends StatefulWidget {
   const TaskDetailView({
@@ -13,12 +18,20 @@ class TaskDetailView extends StatefulWidget {
     required this.dashboardViewModel,
     this.showCloseButton = false,
     this.onClose,
+    this.canToggleFullDetail = false,
+    this.isFullDetail = false,
+    this.onToggleFullDetail,
+    this.onShowFullList,
   });
 
   final TaskDetailViewModel detailViewModel;
   final QueueDashboardViewModel dashboardViewModel;
   final bool showCloseButton;
   final VoidCallback? onClose;
+  final bool canToggleFullDetail;
+  final bool isFullDetail;
+  final VoidCallback? onToggleFullDetail;
+  final VoidCallback? onShowFullList;
 
   @override
   State<TaskDetailView> createState() => _TaskDetailViewState();
@@ -75,6 +88,152 @@ class _TaskDetailViewState extends State<TaskDetailView> {
     }
   }
 
+  bool _attachingFile = false;
+
+  Future<void> _copyText(String text, String label) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Copied $label to clipboard.'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  String _buildCombinedOverviewAndComments(TaskDetailResponse detail) {
+    final buf = StringBuffer();
+    final task = detail.workItem;
+    buf.writeln('# ${task.title}');
+    buf.writeln('Status: ${task.status} • Workspace: ${detail.workspaceName}');
+    if (task.bodyMarkdown != null && task.bodyMarkdown!.trim().isNotEmpty) {
+      buf.writeln('\n## Task Prompt & Context\n${task.bodyMarkdown!.trim()}');
+    }
+    if (task.outcome != null && task.outcome!.trim().isNotEmpty) {
+      buf.writeln('\n## Outcome\n${task.outcome!.trim()}');
+    }
+    if (detail.events.isNotEmpty) {
+      buf.writeln('\n## Comments & Activity Timeline');
+      for (final ev in detail.events) {
+        final actor = ev.isAiHistory
+            ? 'AI Progress History (Live)'
+            : (ev.actorName ?? ev.eventType);
+        final ts = ev.createdDate != null ? ' (${ev.createdDate})' : '';
+        buf.writeln('\n### $actor$ts\n${ev.message.trim()}');
+      }
+    }
+    return buf.toString().trim();
+  }
+
+  String _buildAllCommentsText(TaskDetailResponse detail) {
+    return detail.events.map((ev) {
+      final actor = ev.isAiHistory
+          ? 'AI Progress History (Live)'
+          : (ev.actorName ?? ev.eventType);
+      final ts = ev.createdDate != null ? ' (${ev.createdDate})' : '';
+      return '### $actor$ts\n${ev.message.trim()}';
+    }).join('\n\n');
+  }
+
+  Future<void> _downloadArtifact(
+    TaskArtifact artifact, {
+    BuildContext? anchorContext,
+  }) async {
+    if (artifact.id == null || artifact.id!.isEmpty) {
+      if (artifact.url != null && artifact.url!.isNotEmpty) {
+        await launchUrl(Uri.parse(artifact.url!));
+      }
+      return;
+    }
+    Rect? shareOrigin;
+    final box = (anchorContext ?? context).findRenderObject() as RenderBox?;
+    if (box != null && box.hasSize) {
+      shareOrigin = box.localToGlobal(Offset.zero) & box.size;
+    }
+    try {
+      final content =
+          await widget.detailViewModel.loadDeliverablePreview(artifact.id!);
+      final Uint8List bytes = content.contentBase64.isNotEmpty
+          ? base64Decode(content.contentBase64)
+          : Uint8List.fromList(utf8.encode(content.textContent ?? ''));
+      final fileName =
+          content.fileName.isNotEmpty ? content.fileName : artifact.name;
+      final mime = content.mimeType.isNotEmpty
+          ? content.mimeType
+          : guessMimeTypeFromFileName(fileName);
+      final statusMsg = await saveOrShareArtifact(
+        fileName: fileName,
+        mimeType: mime,
+        bytes: bytes,
+        shareOrigin: shareOrigin,
+      );
+      if (statusMsg != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(statusMsg)),
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Download failed: $err')),
+        );
+      }
+    }
+  }
+
+  Future<void> _reattachArtifact(TaskArtifact artifact) async {
+    final detail = widget.detailViewModel.detail;
+    if (detail == null) return;
+    await ReattachArtifactDialog.show(
+      context,
+      artifact: artifact,
+      sourceWorkItemId: detail.workItem.id,
+      sourceProjectId: detail.workItem.projectId,
+      detailViewModel: widget.detailViewModel,
+      dashboardViewModel: widget.dashboardViewModel,
+    );
+  }
+
+  Future<void> _pickAndAttachFiles() async {
+    final result = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
+      withData: true,
+    );
+    if (result == null || !mounted) return;
+    final pending = <PendingAttachmentFile>[];
+    for (final f in result.files) {
+      final bytes = f.bytes;
+      if (bytes == null) continue;
+      pending.add(
+        PendingAttachmentFile(
+          fileName: f.name,
+          mimeType: guessMimeTypeFromFileName(f.name),
+          bytes: bytes,
+        ),
+      );
+    }
+    if (pending.isEmpty) return;
+    setState(() => _attachingFile = true);
+    try {
+      await widget.detailViewModel.attachFilesToCurrentTask(pending);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Attached ${pending.length} file(s) to this task.'),
+          ),
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Attach failed: $err')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _attachingFile = false);
+    }
+  }
+
   Future<void> _previewArtifact(TaskArtifact artifact) async {
     if (artifact.id == null || artifact.id!.isEmpty) {
       if (artifact.url != null && artifact.url!.isNotEmpty) {
@@ -89,6 +248,7 @@ class _TaskDetailViewState extends State<TaskDetailView> {
         return FutureBuilder<DeliverableContent>(
           future: widget.detailViewModel.loadDeliverablePreview(artifact.id!),
           builder: (context, snapshot) {
+            final data = snapshot.data;
             return AlertDialog(
               title: Text(artifact.name, maxLines: 1, overflow: TextOverflow.ellipsis),
               content: ConstrainedBox(
@@ -101,9 +261,28 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                     ? const Center(child: CircularProgressIndicator())
                     : snapshot.hasError
                         ? Text('Preview error: ${snapshot.error}')
-                        : _buildArtifactPreviewBody(snapshot.data!),
+                        : _buildArtifactPreviewBody(data!),
               ),
               actions: [
+                if (data?.textContent != null)
+                  TextButton.icon(
+                    onPressed: () => _copyText(data!.textContent!, artifact.name),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Copy'),
+                  ),
+                TextButton.icon(
+                  onPressed: () => _downloadArtifact(artifact, anchorContext: ctx),
+                  icon: const Icon(Icons.download_outlined, size: 16),
+                  label: const Text('Download'),
+                ),
+                TextButton.icon(
+                  onPressed: () {
+                    Navigator.of(ctx).pop();
+                    _reattachArtifact(artifact);
+                  },
+                  icon: const Icon(Icons.attach_file, size: 16),
+                  label: const Text('Reattach'),
+                ),
                 TextButton(
                   onPressed: () => Navigator.of(ctx).pop(),
                   child: const Text('Close'),
@@ -123,6 +302,14 @@ class _TaskDetailViewState extends State<TaskDetailView> {
       );
     }
     if (data.textContent != null) {
+      final isMd = data.extension.toLowerCase() == 'md' ||
+          data.extension.toLowerCase() == 'markdown' ||
+          data.mimeType.contains('markdown');
+      if (isMd) {
+        return SingleChildScrollView(
+          child: TaskMarkdownView(data: data.textContent!, fontSize: 13),
+        );
+      }
       return SingleChildScrollView(
         child: SelectionArea(
           child: Text(
@@ -222,6 +409,25 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                           onPressed: () => vm.refresh(),
                           tooltip: 'Refresh task',
                         ),
+                        if (widget.canToggleFullDetail && !widget.isFullDetail)
+                          OutlinedButton.icon(
+                            onPressed: widget.onToggleFullDetail,
+                            icon: const Icon(Icons.open_in_full, size: 15),
+                            label: const Text('Full Width Detail'),
+                          ),
+                        if (widget.canToggleFullDetail && widget.isFullDetail) ...[
+                          OutlinedButton.icon(
+                            onPressed: widget.onToggleFullDetail,
+                            icon: const Icon(Icons.vertical_split_outlined, size: 15),
+                            label: const Text('Split View'),
+                          ),
+                          if (widget.onShowFullList != null)
+                            OutlinedButton.icon(
+                              onPressed: widget.onShowFullList,
+                              icon: const Icon(Icons.view_list_outlined, size: 15),
+                              label: const Text('Full Width List'),
+                            ),
+                        ],
                         if (widget.showCloseButton)
                           IconButton(
                             icon: const Icon(Icons.close, size: 18),
@@ -331,6 +537,30 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                     ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: () => _copyText(
+                                _buildCombinedOverviewAndComments(detail),
+                                'overview & comments',
+                              ),
+                              icon: const Icon(Icons.copy_all_outlined, size: 16),
+                              label: const Text('Copy Overview & Comments'),
+                            ),
+                            if (detail.events.isNotEmpty)
+                              OutlinedButton.icon(
+                                onPressed: () => _copyText(
+                                  _buildAllCommentsText(detail),
+                                  'all comments',
+                                ),
+                                icon: const Icon(Icons.forum_outlined, size: 16),
+                                label: const Text('Copy All Comments'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
                         if (task.bodyMarkdown != null &&
                             task.bodyMarkdown!.trim().isNotEmpty) ...[
                           Card(
@@ -339,16 +569,30 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text(
-                                    'TASK PROMPT & CONTEXT',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: Color(0xFF64748B),
-                                    ),
+                                  Row(
+                                    children: [
+                                      const Expanded(
+                                        child: Text(
+                                          'TASK PROMPT & CONTEXT',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFF64748B),
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: () => _copyText(
+                                          task.bodyMarkdown!,
+                                          'overview',
+                                        ),
+                                        icon: const Icon(Icons.copy_rounded, size: 14),
+                                        label: const Text('Copy'),
+                                      ),
+                                    ],
                                   ),
                                   const SizedBox(height: 8),
-                                  SelectableText(task.bodyMarkdown!),
+                                  TaskMarkdownView(data: task.bodyMarkdown!),
                                 ],
                               ),
                             ),
@@ -362,16 +606,30 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text(
-                                    'OUTCOME',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: Color(0xFF059669),
-                                    ),
+                                  Row(
+                                    children: [
+                                      const Expanded(
+                                        child: Text(
+                                          'OUTCOME',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFF059669),
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: () => _copyText(
+                                          task.outcome!,
+                                          'outcome',
+                                        ),
+                                        icon: const Icon(Icons.copy_rounded, size: 14),
+                                        label: const Text('Copy'),
+                                      ),
+                                    ],
                                   ),
                                   const SizedBox(height: 8),
-                                  SelectableText(task.outcome!),
+                                  TaskMarkdownView(data: task.outcome!),
                                 ],
                               ),
                             ),
@@ -422,14 +680,24 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                                                 ),
                                               ),
                                             ],
+                                            IconButton(
+                                              onPressed: () => _copyText(
+                                                ev.message,
+                                                'comment',
+                                              ),
+                                              icon: const Icon(
+                                                Icons.copy_rounded,
+                                                size: 15,
+                                              ),
+                                              tooltip: 'Copy comment',
+                                              visualDensity: VisualDensity.compact,
+                                            ),
                                           ],
                                         ),
                                         const SizedBox(height: 6),
-                                        SelectionArea(
-                                          child: Text(
-                                            ev.message,
-                                            style: const TextStyle(fontSize: 12),
-                                          ),
+                                        TaskMarkdownView(
+                                          data: ev.message,
+                                          fontSize: 12.5,
                                         ),
                                       ],
                                     ),
@@ -512,11 +780,9 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                                           ],
                                         ),
                                         const SizedBox(height: 8),
-                                        SelectionArea(
-                                          child: Text(
-                                            e.summary,
-                                            style: const TextStyle(fontSize: 13),
-                                          ),
+                                        TaskMarkdownView(
+                                          data: e.summary,
+                                          fontSize: 13,
                                         ),
                                         if (e.recentToolCalls.isNotEmpty ||
                                             e.filesTouched.isNotEmpty) ...[
@@ -558,6 +824,30 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                     ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              'Artifacts (${detail.deliverables.length})',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _attachingFile ? null : _pickAndAttachFiles,
+                              icon: _attachingFile
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 2),
+                                    )
+                                  : const Icon(Icons.upload_file, size: 16),
+                              label: Text(_attachingFile ? 'Attaching...' : 'Attach File'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
                         if (detail.deliverables.isEmpty)
                           const Card(
                             child: Padding(
@@ -572,23 +862,78 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                           ...detail.deliverables.map((art) => Padding(
                                 padding: const EdgeInsets.only(bottom: 8),
                                 child: Card(
-                                  child: ListTile(
-                                    leading: const Icon(Icons.insert_drive_file_outlined),
-                                    title: Text(
-                                      art.name,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        fontSize: 13,
-                                      ),
-                                    ),
-                                    subtitle: Text(
-                                      '${art.mimeType ?? art.extension ?? 'file'}${art.size != null ? ' • ${(art.size! / 1024).ceil()} KB' : ''}',
-                                      style: const TextStyle(fontSize: 11),
-                                    ),
-                                    trailing: FilledButton.tonalIcon(
-                                      onPressed: () => _previewArtifact(art),
-                                      icon: const Icon(Icons.visibility_outlined, size: 16),
-                                      label: const Text('Preview'),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            const Icon(Icons.insert_drive_file_outlined),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    art.name,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontWeight: FontWeight.w600,
+                                                      fontSize: 13,
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    '${art.mimeType ?? art.extension ?? 'file'}${art.size != null ? ' • ${(art.size! / 1024).ceil()} KB' : ''}',
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      color: Color(0xFF64748B),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 10),
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 8,
+                                          children: [
+                                            FilledButton.tonalIcon(
+                                              onPressed: () => _previewArtifact(art),
+                                              icon: const Icon(
+                                                Icons.visibility_outlined,
+                                                size: 16,
+                                              ),
+                                              label: const Text('Preview'),
+                                            ),
+                                            Builder(
+                                              builder: (btnCtx) => OutlinedButton.icon(
+                                                onPressed: () => _downloadArtifact(
+                                                  art,
+                                                  anchorContext: btnCtx,
+                                                ),
+                                                icon: const Icon(
+                                                  Icons.download_outlined,
+                                                  size: 16,
+                                                ),
+                                                label: const Text('Download'),
+                                              ),
+                                            ),
+                                            OutlinedButton.icon(
+                                              onPressed: () => _reattachArtifact(art),
+                                              icon: const Icon(
+                                                Icons.attach_file,
+                                                size: 16,
+                                              ),
+                                              label: const Text('Reattach'),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
