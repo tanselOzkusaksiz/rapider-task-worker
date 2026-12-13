@@ -12,18 +12,42 @@ class QueueDashboardViewModel extends ChangeNotifier {
   final TaskManagerRepository _repository;
   final void Function(String workItemId)? onTaskMutated;
 
+  static const int pageSize = 20;
+
   OrchestratorOverview? _overview;
   OrchestratorOverview? get overview => _overview;
 
+  List<TaskItem> _queuedTasks = const [];
+  int _totalQueuedCount = 0;
+  bool _hasMoreQueue = false;
+  bool _isLoadingMoreQueue = false;
+  int get totalQueuedCount => _totalQueuedCount;
+  bool get hasMoreQueue => _hasMoreQueue;
+  bool get isLoadingMoreQueue => _isLoadingMoreQueue;
+
+  List<TaskItem> _draftTasks = const [];
+  int _totalDraftCount = 0;
+  bool _hasMoreDrafts = false;
+  bool _isLoadingMoreDrafts = false;
+  int get totalDraftCount => _totalDraftCount;
+  bool get hasMoreDrafts => _hasMoreDrafts;
+  bool get isLoadingMoreDrafts => _isLoadingMoreDrafts;
+
   List<TaskItem> _history = const [];
   List<TaskItem> get history => _history;
+  int _totalHistoryCount = 0;
+  bool _hasMoreHistory = false;
+  bool _isLoadingMoreHistory = false;
+  int get totalHistoryCount => _totalHistoryCount;
+  bool get hasMoreHistory => _hasMoreHistory;
+  bool get isLoadingMoreHistory => _isLoadingMoreHistory;
 
   List<TaskItem> get allKnownTasks {
     final map = <String, TaskItem>{};
     for (final list in [
       _overview?.activeTasks ?? const <TaskItem>[],
-      _overview?.nextQueue ?? const <TaskItem>[],
-      _overview?.draftTasks ?? const <TaskItem>[],
+      _queuedTasks,
+      _draftTasks,
       _history,
     ]) {
       for (final t in list) {
@@ -66,6 +90,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
   }
 
   String _searchQuery = '';
+  String _appliedSearchQuery = '';
   String get searchQuery => _searchQuery;
 
   bool _isLoading = false;
@@ -77,6 +102,8 @@ class QueueDashboardViewModel extends ChangeNotifier {
   String? _serverUrl;
   String? _token;
   Timer? _pollTimer;
+  Timer? _searchDebounceTimer;
+  int _queryGeneration = 0;
 
   void attachSession({required String? serverUrl, required String? token}) {
     final changed = _serverUrl != serverUrl || _token != token;
@@ -85,8 +112,18 @@ class QueueDashboardViewModel extends ChangeNotifier {
     if (_serverUrl == null || _token == null || _token!.isEmpty) {
       _pollTimer?.cancel();
       _pollTimer = null;
+      _searchDebounceTimer?.cancel();
+      _searchDebounceTimer = null;
       _overview = null;
+      _queuedTasks = const [];
+      _draftTasks = const [];
       _history = const [];
+      _totalQueuedCount = 0;
+      _totalDraftCount = 0;
+      _totalHistoryCount = 0;
+      _hasMoreQueue = false;
+      _hasMoreDrafts = false;
+      _hasMoreHistory = false;
       return;
     }
     if (changed) {
@@ -131,16 +168,19 @@ class QueueDashboardViewModel extends ChangeNotifier {
   List<WorkspaceInfo> get scopedWorkspaces => allWorkspaces;
 
   List<TaskItem> get filteredQueue {
-    final list = _overview?.nextQueue ?? const [];
-    return _filterBySearch(list);
+    if (_appliedSearchQuery == _searchQuery.trim()) return _queuedTasks;
+    return _filterBySearch(_queuedTasks);
   }
 
   List<TaskItem> get filteredDrafts {
-    final list = _overview?.draftTasks ?? const [];
-    return _filterBySearch(list);
+    if (_appliedSearchQuery == _searchQuery.trim()) return _draftTasks;
+    return _filterBySearch(_draftTasks);
   }
 
-  List<TaskItem> get filteredHistory => _filterBySearch(_history);
+  List<TaskItem> get filteredHistory {
+    if (_appliedSearchQuery == _searchQuery.trim()) return _history;
+    return _filterBySearch(_history);
+  }
 
   List<TaskItem> _filterBySearch(List<TaskItem> source) {
     final q = _searchQuery.trim().toLowerCase();
@@ -149,7 +189,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
       final hay = [
         t.title,
         t.summary ?? '',
-        t.workspaceName ?? '',
+        resolveWorkspaceName(t.projectId, t.workspaceName),
         t.status,
         t.preferredModel ?? '',
         t.id,
@@ -160,8 +200,29 @@ class QueueDashboardViewModel extends ChangeNotifier {
 
   bool get hasActiveFilters => _searchQuery.trim().isNotEmpty;
 
-  Future<void> refresh({bool silent = false}) async {
+  List<TaskItem> _mergePageOneWithLoadedTail({
+    required List<TaskItem> freshPageOne,
+    required List<TaskItem> existingAll,
+    required Set<String> excludeIds,
+  }) {
+    if (existingAll.length <= pageSize) return freshPageOne;
+    final seen = <String>{for (final t in freshPageOne) t.id};
+    final merged = <TaskItem>[...freshPageOne];
+    for (var i = pageSize; i < existingAll.length; i++) {
+      final t = existingAll[i];
+      if (!seen.contains(t.id) && !excludeIds.contains(t.id)) {
+        seen.add(t.id);
+        merged.add(t);
+      }
+    }
+    return merged;
+  }
+
+  Future<void> refresh({bool silent = false, bool resetPagination = false}) async {
     if (_serverUrl == null || _token == null || _token!.isEmpty) return;
+    if (resetPagination) _queryGeneration++;
+    final gen = _queryGeneration;
+    final currentSearch = _searchQuery.trim();
     if (!silent) {
       _isLoading = true;
       _errorMessage = null;
@@ -174,16 +235,61 @@ class QueueDashboardViewModel extends ChangeNotifier {
           token: _token!,
           workspaceScope: 'all',
           projectId: selectedProjectId,
+          queueLimit: pageSize,
+          queueSkip: 0,
+          draftLimit: pageSize,
+          draftSkip: 0,
+          search: currentSearch,
         ),
-        _repository.getHistory(
+        _repository.getHistoryPage(
           serverUrl: _serverUrl!,
           token: _token!,
           workspaceScope: 'all',
           projectId: selectedProjectId,
+          limit: pageSize,
+          skip: 0,
+          search: currentSearch,
         ),
       ]);
-      _overview = results[0] as OrchestratorOverview;
-      _history = results[1] as List<TaskItem>;
+      if (gen != _queryGeneration) return;
+      final ov = results[0] as OrchestratorOverview;
+      final histPage = results[1] as PaginatedTasksResult;
+
+      _overview = ov;
+      _appliedSearchQuery = currentSearch;
+
+      final activeIds = <String>{for (final t in ov.activeTasks) t.id};
+      final histIds = <String>{for (final t in histPage.items) t.id};
+
+      if (!silent || resetPagination) {
+        _queuedTasks = ov.nextQueue;
+        _draftTasks = ov.draftTasks;
+        _history = histPage.items;
+      } else {
+        _queuedTasks = _mergePageOneWithLoadedTail(
+          freshPageOne: ov.nextQueue,
+          existingAll: _queuedTasks,
+          excludeIds: {...activeIds, ...histIds},
+        );
+        _draftTasks = _mergePageOneWithLoadedTail(
+          freshPageOne: ov.draftTasks,
+          existingAll: _draftTasks,
+          excludeIds: {...activeIds, ...histIds},
+        );
+        _history = _mergePageOneWithLoadedTail(
+          freshPageOne: histPage.items,
+          existingAll: _history,
+          excludeIds: activeIds,
+        );
+      }
+
+      _totalQueuedCount = ov.totalQueuedCount;
+      _hasMoreQueue = ov.hasMoreQueue && _queuedTasks.length < _totalQueuedCount;
+      _totalDraftCount = ov.draftCount;
+      _hasMoreDrafts = ov.hasMoreDrafts && _draftTasks.length < _totalDraftCount;
+      _totalHistoryCount = histPage.totalCount;
+      _hasMoreHistory = histPage.hasMore && _history.length < _totalHistoryCount;
+
       if (_rememberedProjectId != null) {
         final match = rememberedWorkspace;
         if (match != null && match.name.trim().isNotEmpty) {
@@ -199,6 +305,130 @@ class QueueDashboardViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> loadMoreQueue() async {
+    if (_serverUrl == null ||
+        _token == null ||
+        _isLoadingMoreQueue ||
+        !_hasMoreQueue) {
+      return;
+    }
+    final gen = _queryGeneration;
+    _isLoadingMoreQueue = true;
+    notifyListeners();
+    try {
+      final ov = await _repository.getOverview(
+        serverUrl: _serverUrl!,
+        token: _token!,
+        workspaceScope: 'all',
+        projectId: selectedProjectId,
+        queueLimit: pageSize,
+        queueSkip: _queuedTasks.length,
+        draftLimit: 1,
+        draftSkip: 0,
+        search: _appliedSearchQuery,
+      );
+      if (gen != _queryGeneration) return;
+      final existingIds = <String>{for (final t in _queuedTasks) t.id};
+      final next = <TaskItem>[..._queuedTasks];
+      for (final t in ov.nextQueue) {
+        if (!existingIds.contains(t.id)) {
+          existingIds.add(t.id);
+          next.add(t);
+        }
+      }
+      _queuedTasks = next;
+      _totalQueuedCount = ov.totalQueuedCount;
+      _hasMoreQueue = ov.hasMoreQueue && _queuedTasks.length < _totalQueuedCount;
+    } catch (err) {
+      _errorMessage = err.toString();
+    } finally {
+      _isLoadingMoreQueue = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadMoreDrafts() async {
+    if (_serverUrl == null ||
+        _token == null ||
+        _isLoadingMoreDrafts ||
+        !_hasMoreDrafts) {
+      return;
+    }
+    final gen = _queryGeneration;
+    _isLoadingMoreDrafts = true;
+    notifyListeners();
+    try {
+      final ov = await _repository.getOverview(
+        serverUrl: _serverUrl!,
+        token: _token!,
+        workspaceScope: 'all',
+        projectId: selectedProjectId,
+        queueLimit: 1,
+        queueSkip: 0,
+        draftLimit: pageSize,
+        draftSkip: _draftTasks.length,
+        search: _appliedSearchQuery,
+      );
+      if (gen != _queryGeneration) return;
+      final existingIds = <String>{for (final t in _draftTasks) t.id};
+      final next = <TaskItem>[..._draftTasks];
+      for (final t in ov.draftTasks) {
+        if (!existingIds.contains(t.id)) {
+          existingIds.add(t.id);
+          next.add(t);
+        }
+      }
+      _draftTasks = next;
+      _totalDraftCount = ov.draftCount;
+      _hasMoreDrafts = ov.hasMoreDrafts && _draftTasks.length < _totalDraftCount;
+    } catch (err) {
+      _errorMessage = err.toString();
+    } finally {
+      _isLoadingMoreDrafts = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadMoreHistory() async {
+    if (_serverUrl == null ||
+        _token == null ||
+        _isLoadingMoreHistory ||
+        !_hasMoreHistory) {
+      return;
+    }
+    final gen = _queryGeneration;
+    _isLoadingMoreHistory = true;
+    notifyListeners();
+    try {
+      final page = await _repository.getHistoryPage(
+        serverUrl: _serverUrl!,
+        token: _token!,
+        workspaceScope: 'all',
+        projectId: selectedProjectId,
+        limit: pageSize,
+        skip: _history.length,
+        search: _appliedSearchQuery,
+      );
+      if (gen != _queryGeneration) return;
+      final existingIds = <String>{for (final t in _history) t.id};
+      final next = <TaskItem>[..._history];
+      for (final t in page.items) {
+        if (!existingIds.contains(t.id)) {
+          existingIds.add(t.id);
+          next.add(t);
+        }
+      }
+      _history = next;
+      _totalHistoryCount = page.totalCount;
+      _hasMoreHistory = page.hasMore && _history.length < _totalHistoryCount;
+    } catch (err) {
+      _errorMessage = err.toString();
+    } finally {
+      _isLoadingMoreHistory = false;
+      notifyListeners();
+    }
+  }
+
   void setAllWorkspacesMode() {
     if (_workspaceFilterMode == 'all') return;
     _workspaceFilterMode = 'all';
@@ -207,7 +437,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
       workspaceId: _rememberedProjectId,
       workspaceName: _rememberedProjectName,
     );
-    refresh();
+    refresh(resetPagination: true);
   }
 
   void activateSelectedWorkspaceMode() {
@@ -219,7 +449,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
       workspaceId: _rememberedProjectId,
       workspaceName: _rememberedProjectName,
     );
-    refresh();
+    refresh(resetPagination: true);
   }
 
   void selectWorkspace(WorkspaceInfo workspace) {
@@ -231,17 +461,28 @@ class QueueDashboardViewModel extends ChangeNotifier {
       workspaceId: workspace.id,
       workspaceName: workspace.name,
     );
-    refresh();
+    refresh(resetPagination: true);
   }
 
   void setSearchQuery(String query) {
+    if (_searchQuery == query) return;
     _searchQuery = query;
     notifyListeners();
+    _searchDebounceTimer?.cancel();
+    if (query.trim().isEmpty) {
+      refresh(resetPagination: true);
+      return;
+    }
+    _searchDebounceTimer = Timer(const Duration(milliseconds: 300), () {
+      refresh(resetPagination: true);
+    });
   }
 
   void clearAllFilters() {
+    _searchDebounceTimer?.cancel();
     _searchQuery = '';
     notifyListeners();
+    refresh(resetPagination: true);
   }
 
   Future<TaskItem?> createTask({
@@ -349,6 +590,7 @@ class QueueDashboardViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _searchDebounceTimer?.cancel();
     super.dispose();
   }
 }

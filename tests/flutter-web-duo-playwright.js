@@ -192,9 +192,13 @@ async function startInMemoryRapiderBackend() {
           res,
           200,
           await ctrl.getOverview(
-            Number(parsed.searchParams.get('queueLimit') || 50),
+            Number(parsed.searchParams.get('queueLimit') || 20),
             parsed.searchParams.get('workspaceScope') || 'all',
-            parsed.searchParams.get('projectId') || undefined
+            parsed.searchParams.get('projectId') || undefined,
+            Number(parsed.searchParams.get('queueSkip') || 0),
+            Number(parsed.searchParams.get('draftLimit') || 20),
+            Number(parsed.searchParams.get('draftSkip') || 0),
+            parsed.searchParams.get('search') || undefined
           )
         );
       }
@@ -203,9 +207,12 @@ async function startInMemoryRapiderBackend() {
           res,
           200,
           await ctrl.getHistory(
-            Number(parsed.searchParams.get('limit') || 30),
+            Number(parsed.searchParams.get('limit') || 20),
             parsed.searchParams.get('workspaceScope') || 'all',
-            parsed.searchParams.get('projectId') || undefined
+            parsed.searchParams.get('projectId') || undefined,
+            parsed.searchParams.get('status') || undefined,
+            Number(parsed.searchParams.get('skip') || 0),
+            parsed.searchParams.get('search') || undefined
           )
         );
       }
@@ -280,6 +287,18 @@ async function startInMemoryRapiderBackend() {
       return sendJson(res, err.statusCode || 500, { error: { message: err.message } });
     }
   });
+
+  // Seed 23 historical completed tasks so History pagination (limit 20 + Load More) can be verified
+  for (let i = 1; i <= 23; i++) {
+    await workItemRepo.create({
+      projectId: 'proj-alpha',
+      kind: 'task',
+      status: 'completed',
+      title: `Seeded History Task ${String(i).padStart(2, '0')}`,
+      outcome: `Completed check #${i}`,
+      updatedDate: new Date(Date.now() - (25 - i) * 60_000),
+    });
+  }
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
@@ -550,7 +569,13 @@ async function runPlaywrightDuoE2E() {
       .first()
       .waitFor({ state: 'visible', timeout: 10000 });
     await page.getByRole('button', { name: 'Copy' }).first().click();
-    await page.getByRole('button', { name: 'Copy Task UUID' }).click();
+    assert.equal(
+      await page.getByRole('button', { name: 'Copy Task UUID' }).count(),
+      0,
+      'Copy Task UUID must not remain in the top toolbar'
+    );
+    await page.getByRole('button', { name: 'Copy Task Id' }).click();
+    await page.getByRole('button', { name: 'Copy Workspace Id' }).click();
 
     // Test Full Width Detail <-> Split View <-> Full Width List <-> Split View
     await page.getByRole('button', { name: 'Full Width Detail' }).click();
@@ -605,8 +630,15 @@ async function runPlaywrightDuoE2E() {
     await taskCardLoc.click();
     await page.waitForTimeout(300);
 
-    // 4. Stop Task while running
+    // 4. Stop Task while running (with confirmation modal: Cancel first, then Confirm Stop)
     await page.getByRole('button', { name: 'Stop' }).first().click();
+    await page.getByText('Stop Running Task?').waitFor({ state: 'visible', timeout: 8000 });
+    await page.getByRole('button', { name: 'Cancel' }).last().click();
+    await page.getByText('Stop Running Task?').waitFor({ state: 'hidden', timeout: 8000 });
+
+    await page.getByRole('button', { name: 'Stop' }).first().click();
+    await page.getByText('Stop Running Task?').waitFor({ state: 'visible', timeout: 8000 });
+    await page.getByRole('button', { name: 'Confirm Stop' }).click();
     await page
       .getByText('STOPPED')
       .or(page.locator('[aria-label*="STOPPED"]'))
@@ -619,13 +651,34 @@ async function runPlaywrightDuoE2E() {
     await page.waitForTimeout(450);
     await page.screenshot({ path: path.join(SCREENSHOTS_DIR, '06-duo-stopped.png') });
 
-    // Re-start stopped task and confirm LIVE FOLLOWING returns
+    // Re-start stopped task via confirmation modal and confirm LIVE FOLLOWING returns
     await page.getByRole('button', { name: 'Start #1' }).first().click();
+    await page.getByText('Start Task at Top (#1)?').waitFor({ state: 'visible', timeout: 8000 });
+    await page.getByRole('button', { name: 'Confirm Start #1' }).click();
     await page
       .getByText('LIVE FOLLOWING')
       .or(page.locator('[aria-label*="LIVE FOLLOWING"]'))
       .first()
       .waitFor({ state: 'visible', timeout: 10000 });
+
+    // 4b. Verify History fetches 20 items initially and Load More loads the remaining items
+    await page
+      .locator('[aria-label*="History"]')
+      .or(page.getByRole('button', { name: /History/i }))
+      .or(page.getByText('History', { exact: true }))
+      .first()
+      .click();
+    const showingHeader = page.getByText(/Showing 20 of 2[34] tasks/i).first();
+    await showingHeader.waitFor({ state: 'visible', timeout: 8000 });
+    await showingHeader.hover();
+    await page.mouse.wheel(0, 2400);
+    await page.waitForTimeout(450);
+    const loadMoreHist = page.getByRole('button', { name: /Load More \(20 of 2[34]\)/i }).first();
+    await loadMoreHist.waitFor({ state: 'visible', timeout: 8000 });
+    await loadMoreHist.click();
+    await page.mouse.wheel(0, -2400);
+    await page.waitForTimeout(400);
+    await page.getByText(/History \(2[34]\)/i).first().waitFor({ state: 'visible', timeout: 8000 });
 
     // 5. Verify wider Duo 2 open landscape (1114x720) & zero horizontal scroll
     await page.setViewportSize({ width: 1114, height: 720 });

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../../data/models/orchestrator_models.dart';
 import '../../core/app_theme.dart';
 import '../../view_models/queue_dashboard_view_model.dart';
+import '../task_detail/task_action_confirm_dialog.dart';
 
 class QueueView extends StatefulWidget {
   const QueueView({
@@ -53,6 +54,25 @@ class _QueueViewState extends State<QueueView> {
         ),
       );
     }
+  }
+
+  Future<void> _confirmAndControl(
+    BuildContext context,
+    TaskItem item,
+    String action,
+  ) async {
+    final wsName = widget.viewModel.resolveWorkspaceName(
+      item.projectId,
+      item.workspaceName,
+    );
+    await TaskActionConfirmDialog.show(
+      context,
+      action: action,
+      taskTitle: item.title,
+      workspaceName: wsName,
+      taskStatus: item.status,
+      onExecute: () => widget.viewModel.controlTask(item.id, action),
+    );
   }
 
   @override
@@ -174,8 +194,8 @@ class _QueueViewState extends State<QueueView> {
                       ),
                       selected: t.id == selectedTaskId,
                       onTap: () => onSelectTask(t.id),
-                      onStop: () => viewModel.controlTask(t.id, 'stop'),
-                      onKill: () => viewModel.controlTask(t.id, 'kill'),
+                      onStop: () => _confirmAndControl(context, t, 'stop'),
+                      onKill: () => _confirmAndControl(context, t, 'kill'),
                     )),
 
               const SizedBox(height: 20),
@@ -186,7 +206,9 @@ class _QueueViewState extends State<QueueView> {
                 children: [
                   Expanded(
                     child: Text(
-                      'Queued Tasks (${queued.length})',
+                      viewModel.totalQueuedCount > queued.length
+                          ? 'Queued Tasks (${queued.length} of ${viewModel.totalQueuedCount})'
+                          : 'Queued Tasks (${queued.length})',
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                     ),
@@ -301,24 +323,24 @@ class _QueueViewState extends State<QueueView> {
                                         runSpacing: 4,
                                         children: [
                                           OutlinedButton.icon(
-                                            onPressed: () => viewModel.controlTask(
-                                                item.id, 'requeue_top'),
+                                            onPressed: () => _confirmAndControl(
+                                                context, item, 'requeue_top'),
                                             icon: const Icon(
                                                 Icons.vertical_align_top,
                                                 size: 15),
                                             label: const Text('Pin #1'),
                                           ),
                                           OutlinedButton.icon(
-                                            onPressed: () =>
-                                                viewModel.controlTask(item.id, 'stop'),
+                                            onPressed: () => _confirmAndControl(
+                                                context, item, 'stop'),
                                             icon: const Icon(
                                                 Icons.pause_circle_outline,
                                                 size: 15),
                                             label: const Text('Pause'),
                                           ),
                                           TextButton.icon(
-                                            onPressed: () => viewModel.controlTask(
-                                                item.id, 'cancel'),
+                                            onPressed: () => _confirmAndControl(
+                                                context, item, 'cancel'),
                                             icon: const Icon(Icons.cancel_outlined,
                                                 size: 15, color: Colors.red),
                                             label: const Text('Cancel',
@@ -337,11 +359,35 @@ class _QueueViewState extends State<QueueView> {
                     );
                   },
                 ),
+              if (viewModel.hasMoreQueue) ...[
+                const SizedBox(height: 8),
+                Center(
+                  child: OutlinedButton.icon(
+                    onPressed: viewModel.isLoadingMoreQueue
+                        ? null
+                        : viewModel.loadMoreQueue,
+                    icon: viewModel.isLoadingMoreQueue
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.expand_more, size: 18),
+                    label: Text(
+                      viewModel.isLoadingMoreQueue
+                          ? 'Loading more...'
+                          : 'Load More (${queued.length} of ${viewModel.totalQueuedCount})',
+                    ),
+                  ),
+                ),
+              ],
 
               if (drafts.isNotEmpty) ...[
                 const SizedBox(height: 20),
                 Text(
-                  'Draft & Stopped Tasks (${drafts.length})',
+                  viewModel.totalDraftCount > drafts.length
+                      ? 'Draft & Stopped Tasks (${drafts.length} of ${viewModel.totalDraftCount})'
+                      : 'Draft & Stopped Tasks (${drafts.length})',
                   style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 8),
@@ -402,8 +448,8 @@ class _QueueViewState extends State<QueueView> {
                                       label: const Text('Start'),
                                     ),
                                     TextButton.icon(
-                                      onPressed: () =>
-                                          viewModel.controlTask(item.id, 'cancel'),
+                                      onPressed: () => _confirmAndControl(
+                                          context, item, 'cancel'),
                                       icon: const Icon(Icons.cancel_outlined,
                                           size: 16, color: Colors.red),
                                       label: const Text('Cancel',
@@ -417,6 +463,28 @@ class _QueueViewState extends State<QueueView> {
                         ),
                       ),
                     )),
+                if (viewModel.hasMoreDrafts) ...[
+                  const SizedBox(height: 8),
+                  Center(
+                    child: OutlinedButton.icon(
+                      onPressed: viewModel.isLoadingMoreDrafts
+                          ? null
+                          : viewModel.loadMoreDrafts,
+                      icon: viewModel.isLoadingMoreDrafts
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.expand_more, size: 18),
+                      label: Text(
+                        viewModel.isLoadingMoreDrafts
+                            ? 'Loading more...'
+                            : 'Load More Drafts (${drafts.length} of ${viewModel.totalDraftCount})',
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ],
           ),

@@ -16,6 +16,8 @@ class RapiderApiException implements Exception {
 class RapiderApiService {
   RapiderApiService({http.Client? client}) : _client = client ?? http.Client();
 
+  static const int kDefaultPageSize = 20;
+
   final http.Client _client;
 
   static const _fallbackModels = <Map<String, dynamic>>[
@@ -62,6 +64,74 @@ class RapiderApiService {
     return (res['data'] as List<dynamic>? ?? const [])
         .whereType<Map<String, dynamic>>()
         .toList();
+  }
+
+  Future<int?> _fetchCountDirect(
+    String baseUrl, {
+    required String token,
+    required Map<String, dynamic> where,
+  }) async {
+    try {
+      final res = await _requestJson(
+        'GET',
+        baseUrl,
+        '/work-items/count',
+        token: token,
+        query: {'where': jsonEncode(where)},
+      );
+      final rawCount = res['count'];
+      if (rawCount is num) return rawCount.toInt();
+    } catch (_) {}
+    return null;
+  }
+
+  Map<String, dynamic> _buildDirectWorkItemWhere({
+    required dynamic statusFilter,
+    required String scopeMode,
+    required String filterPid,
+    required Set<String> myProjectIds,
+    required List<WorkspaceInfo> workspaces,
+    String? search,
+  }) {
+    final conditions = <Map<String, dynamic>>[
+      {'kind': 'task'},
+      {'status': statusFilter},
+    ];
+    if (filterPid.isNotEmpty) {
+      conditions.add({'projectId': filterPid});
+    } else if (scopeMode == 'mine' && myProjectIds.isNotEmpty) {
+      conditions.add({
+        'projectId': {'inq': myProjectIds.toList()},
+      });
+    }
+    final q = (search ?? '').trim();
+    if (q.isNotEmpty) {
+      final escaped = RegExp.escape(q);
+      final likeClause = {'like': '.*$escaped.*', 'options': 'i'};
+      final qLower = q.toLowerCase();
+      final matchingWsIds = workspaces
+          .where((w) =>
+              w.name.toLowerCase().contains(qLower) ||
+              (w.key ?? '').toLowerCase().contains(qLower))
+          .map((w) => w.id)
+          .where((id) => id.isNotEmpty)
+          .toList();
+      final orClauses = <Map<String, dynamic>>[
+        {'title': likeClause},
+        {'summary': likeClause},
+        {'bodyMarkdown': likeClause},
+        {'status': likeClause},
+        {'preferredModel': likeClause},
+        {'outcome': likeClause},
+        {'id': likeClause},
+        if (matchingWsIds.isNotEmpty)
+          {
+            'projectId': {'inq': matchingWsIds},
+          },
+      ];
+      conditions.add({'or': orClauses});
+    }
+    return conditions.length == 1 ? conditions.first : {'and': conditions};
   }
 
   Future<String> _acquireProjectScopedToken({
@@ -348,13 +418,22 @@ class RapiderApiService {
     required String token,
     String workspaceScope = 'mine',
     String? projectId,
-    int queueLimit = 50,
+    int queueLimit = kDefaultPageSize,
+    int queueSkip = 0,
+    int draftLimit = kDefaultPageSize,
+    int draftSkip = 0,
+    String? search,
   }) async {
+    final cleanSearch = (search ?? '').trim();
     try {
       final query = <String, String>{
         'queueLimit': '$queueLimit',
+        'queueSkip': '$queueSkip',
+        'draftLimit': '$draftLimit',
+        'draftSkip': '$draftSkip',
         'workspaceScope': workspaceScope,
         if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+        if (cleanSearch.isNotEmpty) 'search': cleanSearch,
       };
       final json = await _requestJson(
         'GET',
@@ -372,74 +451,144 @@ class RapiderApiService {
           workspaceScope.toLowerCase() == 'mine' ? 'mine' : 'all';
       final filterPid = (projectId ?? '').trim();
 
-      final wsFuture = _loadWorkspacesDirect(serverUrl, token, personId);
-      final tasksFuture = _fetchListJson(
-        serverUrl,
-        '/work-items',
-        token: token,
-        filter: {
-          'where': {'kind': 'task'},
-          'order': ['updatedDate DESC'],
-          'limit': 200,
-        },
+      final wsRes = await _loadWorkspacesDirect(serverUrl, token, personId);
+
+      final runningWhere = _buildDirectWorkItemWhere(
+        statusFilter: 'running',
+        scopeMode: scopeMode,
+        filterPid: filterPid,
+        myProjectIds: wsRes.myProjectIds,
+        workspaces: wsRes.workspaces,
+        search: cleanSearch,
       );
-      final wsRes = await wsFuture;
-      final rawTasks = await tasksFuture;
+      final queuedWhere = _buildDirectWorkItemWhere(
+        statusFilter: {
+          'inq': ['open', 'queued'],
+        },
+        scopeMode: scopeMode,
+        filterPid: filterPid,
+        myProjectIds: wsRes.myProjectIds,
+        workspaces: wsRes.workspaces,
+        search: cleanSearch,
+      );
+      final draftWhere = _buildDirectWorkItemWhere(
+        statusFilter: {
+          'inq': ['draft', 'on_hold', 'stopped'],
+        },
+        scopeMode: scopeMode,
+        filterPid: filterPid,
+        myProjectIds: wsRes.myProjectIds,
+        workspaces: wsRes.workspaces,
+        search: cleanSearch,
+      );
 
-      bool matchesScope(String? pid) {
-        if (filterPid.isNotEmpty) return pid == filterPid;
-        if (scopeMode == 'mine' && wsRes.myProjectIds.isNotEmpty) {
-          return pid != null && wsRes.myProjectIds.contains(pid);
-        }
-        return true;
-      }
+      final results = await Future.wait([
+        _fetchListJson(
+          serverUrl,
+          '/work-items',
+          token: token,
+          filter: {
+            'where': runningWhere,
+            'order': ['updatedDate DESC'],
+            'limit': kDefaultPageSize,
+          },
+        ),
+        _fetchListJson(
+          serverUrl,
+          '/work-items',
+          token: token,
+          filter: {
+            'where': queuedWhere,
+            'order': ['queueOrder ASC', 'occurredAt ASC', 'createdDate ASC'],
+            'limit': queueLimit,
+            'skip': queueSkip,
+          },
+        ),
+        _fetchListJson(
+          serverUrl,
+          '/work-items',
+          token: token,
+          filter: {
+            'where': draftWhere,
+            'order': ['updatedDate DESC', 'createdDate DESC'],
+            'limit': draftLimit,
+            'skip': draftSkip,
+          },
+        ),
+        _fetchCountDirect(serverUrl, token: token, where: queuedWhere),
+        _fetchCountDirect(serverUrl, token: token, where: draftWhere),
+      ]);
 
-      final activeRaw = <Map<String, dynamic>>[];
-      final queuedRaw = <Map<String, dynamic>>[];
-      final draftRaw = <Map<String, dynamic>>[];
+      final rawRunning = results[0] as List<Map<String, dynamic>>;
+      final rawQueued = results[1] as List<Map<String, dynamic>>;
+      final rawDrafts = results[2] as List<Map<String, dynamic>>;
+      final queuedCountRes = results[3] as int?;
+      final draftCountRes = results[4] as int?;
 
-      for (final raw in rawTasks) {
+      Map<String, dynamic> enrich(Map<String, dynamic> raw) {
         final pid = raw['projectId']?.toString();
-        if (!matchesScope(pid)) continue;
-        final enriched = <String, dynamic>{
+        return {
           ...raw,
           if (pid != null && wsRes.names.containsKey(pid))
             'workspaceName': wsRes.names[pid],
         };
-        final st = (enriched['status'] ?? 'open').toString().toLowerCase();
-        if (st == 'running') {
-          activeRaw.add(enriched);
-        } else if (st == 'open' || st == 'queued') {
-          queuedRaw.add(enriched);
-        } else if (st == 'draft' || st == 'on_hold' || st == 'stopped') {
-          draftRaw.add(enriched);
+      }
+
+      // If mock/older /work-items ignores status filter, split defensively
+      final runningOut = <Map<String, dynamic>>[];
+      final queuedOut = <Map<String, dynamic>>[];
+      final draftOut = <Map<String, dynamic>>[];
+
+      for (final raw in rawRunning) {
+        final st = (raw['status'] ?? '').toString().toLowerCase();
+        if (st == 'running') runningOut.add(enrich(raw));
+      }
+      for (final raw in rawQueued) {
+        final st = (raw['status'] ?? 'open').toString().toLowerCase();
+        if (st == 'open' || st == 'queued') queuedOut.add(enrich(raw));
+      }
+      for (final raw in rawDrafts) {
+        final st = (raw['status'] ?? '').toString().toLowerCase();
+        if (st == 'draft' || st == 'on_hold' || st == 'stopped') {
+          draftOut.add(enrich(raw));
         }
       }
 
-      queuedRaw.sort((a, b) {
+      queuedOut.sort((a, b) {
         final cmp = _effectiveQueueOrder(a).compareTo(_effectiveQueueOrder(b));
         if (cmp != 0) return cmp;
         return (a['id'] ?? '').toString().compareTo((b['id'] ?? '').toString());
       });
 
       final nextQueue = <TaskItem>[];
-      for (var i = 0; i < queuedRaw.length && i < queueLimit; i++) {
-        nextQueue.add(TaskItem.fromJson({...queuedRaw[i], 'rank': i + 1}));
+      for (var i = 0; i < queuedOut.length && i < queueLimit; i++) {
+        nextQueue.add(TaskItem.fromJson({...queuedOut[i], 'rank': queueSkip + i + 1}));
       }
+
+      final totalQueuedCount = queuedCountRes ??
+          (queueSkip + nextQueue.length + (rawQueued.length >= queueLimit ? 1 : 0));
+      final totalDraftCount = draftCountRes ??
+          (draftSkip + draftOut.length + (rawDrafts.length >= draftLimit ? 1 : 0));
 
       return OrchestratorOverview(
         maxConcurrent: 5,
         paused: false,
         hardPaused: false,
         defaultModel: 'gemini-3.8-flash-medium',
-        activeCount: activeRaw.length,
-        totalQueuedCount: queuedRaw.length,
-        draftCount: draftRaw.length,
+        activeCount: runningOut.length,
+        totalQueuedCount: totalQueuedCount,
+        draftCount: totalDraftCount,
         onlineWorkersCount: 0,
+        queueSkip: queueSkip,
+        queueLimit: queueLimit,
+        hasMoreQueue: queueSkip + nextQueue.length < totalQueuedCount,
+        draftSkip: draftSkip,
+        draftLimit: draftLimit,
+        hasMoreDrafts: draftSkip + draftOut.length < totalDraftCount,
         availableModels: _fallbackModels.map(ModelOption.fromJson).toList(),
-        activeTasks: activeRaw.map(TaskItem.fromJson).toList(),
+        activeTasks: runningOut.map(TaskItem.fromJson).toList(),
         nextQueue: nextQueue,
-        draftTasks: draftRaw.map(TaskItem.fromJson).toList(),
+        draftTasks: draftOut.take(draftLimit).map(TaskItem.fromJson).toList(),
         workspaces: wsRes.workspaces,
       );
     }
@@ -450,13 +599,39 @@ class RapiderApiService {
     required String token,
     String workspaceScope = 'mine',
     String? projectId,
-    int limit = 30,
+    int limit = kDefaultPageSize,
+    int skip = 0,
+    String? search,
   }) async {
+    final page = await fetchHistoryPage(
+      serverUrl: serverUrl,
+      token: token,
+      workspaceScope: workspaceScope,
+      projectId: projectId,
+      limit: limit,
+      skip: skip,
+      search: search,
+    );
+    return page.items;
+  }
+
+  Future<PaginatedTasksResult> fetchHistoryPage({
+    required String serverUrl,
+    required String token,
+    String workspaceScope = 'mine',
+    String? projectId,
+    int limit = kDefaultPageSize,
+    int skip = 0,
+    String? search,
+  }) async {
+    final cleanSearch = (search ?? '').trim();
     try {
       final query = <String, String>{
         'limit': '$limit',
+        'skip': '$skip',
         'workspaceScope': workspaceScope,
         if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+        if (cleanSearch.isNotEmpty) 'search': cleanSearch,
       };
       final json = await _requestJson(
         'GET',
@@ -465,10 +640,24 @@ class RapiderApiService {
         token: token,
         query: query,
       );
-      return (json['history'] as List<dynamic>? ?? const [])
+      final items = (json['history'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(TaskItem.fromJson)
           .toList();
+      final totalCount =
+          (json['totalCount'] as num?)?.toInt() ?? (skip + items.length);
+      final hasMore = json.containsKey('hasMore')
+          ? json['hasMore'] == true
+          : (json.containsKey('totalCount')
+              ? skip + items.length < totalCount
+              : items.length >= limit);
+      return PaginatedTasksResult(
+        items: items,
+        totalCount: totalCount,
+        limit: (json['limit'] as num?)?.toInt() ?? limit,
+        skip: (json['skip'] as num?)?.toInt() ?? skip,
+        hasMore: hasMore,
+      );
     } on RapiderApiException catch (e) {
       if (!_shouldFallbackToDirectRest(e)) rethrow;
       final claims = _decodeJwtPayload(token);
@@ -478,39 +667,47 @@ class RapiderApiService {
       final filterPid = (projectId ?? '').trim();
 
       final wsRes = await _loadWorkspacesDirect(serverUrl, token, personId);
-      final rawTasks = await _fetchListJson(
-        serverUrl,
-        '/work-items',
-        token: token,
-        filter: {
-          'where': {
-            'kind': 'task',
-            'status': {
-              'inq': [
-                'resolved',
-                'completed',
-                'pending',
-                'failed',
-                'rejected',
-                'cancelled',
-                'stopped',
-                'lost',
-              ],
-            },
-          },
-          'order': ['updatedDate DESC'],
-          'limit': limit * 2,
+      final historyWhere = _buildDirectWorkItemWhere(
+        statusFilter: {
+          'inq': [
+            'resolved',
+            'completed',
+            'pending',
+            'failed',
+            'rejected',
+            'cancelled',
+            'stopped',
+            'lost',
+          ],
         },
+        scopeMode: scopeMode,
+        filterPid: filterPid,
+        myProjectIds: wsRes.myProjectIds,
+        workspaces: wsRes.workspaces,
+        search: cleanSearch,
       );
+
+      final results = await Future.wait([
+        _fetchListJson(
+          serverUrl,
+          '/work-items',
+          token: token,
+          filter: {
+            'where': historyWhere,
+            'order': ['updatedDate DESC', 'createdDate DESC'],
+            'limit': limit,
+            'skip': skip,
+          },
+        ),
+        _fetchCountDirect(serverUrl, token: token, where: historyWhere),
+      ]);
+
+      final rawTasks = results[0] as List<Map<String, dynamic>>;
+      final totalRes = results[1] as int?;
 
       final out = <TaskItem>[];
       for (final raw in rawTasks) {
         final pid = raw['projectId']?.toString();
-        if (filterPid.isNotEmpty) {
-          if (pid != filterPid) continue;
-        } else if (scopeMode == 'mine' && wsRes.myProjectIds.isNotEmpty) {
-          if (pid == null || !wsRes.myProjectIds.contains(pid)) continue;
-        }
         out.add(
           TaskItem.fromJson({
             ...raw,
@@ -518,9 +715,17 @@ class RapiderApiService {
               'workspaceName': wsRes.names[pid],
           }),
         );
-        if (out.length >= limit) break;
       }
-      return out;
+
+      final totalCount =
+          totalRes ?? (skip + out.length + (rawTasks.length >= limit ? 1 : 0));
+      return PaginatedTasksResult(
+        items: out,
+        totalCount: totalCount,
+        limit: limit,
+        skip: skip,
+        hasMore: skip + out.length < totalCount,
+      );
     }
   }
 

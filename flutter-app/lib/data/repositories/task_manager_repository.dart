@@ -120,12 +120,22 @@ class TaskManagerRepository {
     required String token,
     required String workspaceScope,
     String? projectId,
+    int queueLimit = RapiderApiService.kDefaultPageSize,
+    int queueSkip = 0,
+    int draftLimit = RapiderApiService.kDefaultPageSize,
+    int draftSkip = 0,
+    String? search,
   }) =>
       _api.fetchOverview(
         serverUrl: serverUrl,
         token: token,
         workspaceScope: workspaceScope,
         projectId: projectId,
+        queueLimit: queueLimit,
+        queueSkip: queueSkip,
+        draftLimit: draftLimit,
+        draftSkip: draftSkip,
+        search: search,
       );
 
   Future<List<TaskItem>> getHistory({
@@ -133,12 +143,37 @@ class TaskManagerRepository {
     required String token,
     required String workspaceScope,
     String? projectId,
+    int limit = RapiderApiService.kDefaultPageSize,
+    int skip = 0,
+    String? search,
   }) =>
       _api.fetchHistory(
         serverUrl: serverUrl,
         token: token,
         workspaceScope: workspaceScope,
         projectId: projectId,
+        limit: limit,
+        skip: skip,
+        search: search,
+      );
+
+  Future<PaginatedTasksResult> getHistoryPage({
+    required String serverUrl,
+    required String token,
+    required String workspaceScope,
+    String? projectId,
+    int limit = RapiderApiService.kDefaultPageSize,
+    int skip = 0,
+    String? search,
+  }) =>
+      _api.fetchHistoryPage(
+        serverUrl: serverUrl,
+        token: token,
+        workspaceScope: workspaceScope,
+        projectId: projectId,
+        limit: limit,
+        skip: skip,
+        search: search,
       );
 
   Future<TaskDetailResponse> getTaskDetails({

@@ -10,6 +10,7 @@ import '../../core/task_markdown_view.dart';
 import '../../view_models/queue_dashboard_view_model.dart';
 import '../../view_models/task_detail_view_model.dart';
 import 'reattach_artifact_dialog.dart';
+import 'task_action_confirm_dialog.dart';
 
 class TaskDetailView extends StatefulWidget {
   const TaskDetailView({
@@ -296,8 +297,36 @@ class _TaskDetailViewState extends State<TaskDetailView> {
   }
 
   Future<void> _control(String action) async {
+    final detail = widget.detailViewModel.detail;
     final id = widget.detailViewModel.selectedWorkItemId;
     if (id == null) return;
+    final normalized = action.trim().toLowerCase();
+    const confirmable = {
+      'stop',
+      'kill',
+      'cancel',
+      'requeue_top',
+      'pin_top',
+      'start_top',
+    };
+    if (confirmable.contains(normalized) && detail != null) {
+      final wsLabel = widget.dashboardViewModel.resolveWorkspaceName(
+        detail.workItem.projectId,
+        detail.workspaceName,
+      );
+      await TaskActionConfirmDialog.show(
+        context,
+        action: action,
+        taskTitle: detail.workItem.title,
+        workspaceName: wsLabel,
+        taskStatus: detail.workItem.status,
+        onExecute: () async {
+          await widget.dashboardViewModel.controlTask(id, action);
+          await widget.detailViewModel.refresh(silent: true);
+        },
+      );
+      return;
+    }
     await widget.dashboardViewModel.controlTask(id, action);
     await widget.detailViewModel.refresh(silent: true);
   }
@@ -423,11 +452,6 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            _headerIconBtn(
-                              icon: Icons.tag,
-                              tooltip: 'Copy Task UUID',
-                              onPressed: () => _copyText(task.id, 'task UUID'),
-                            ),
                             if (task.isDraftOrStopped) ...[
                               _headerIconBtn(
                                 icon: Icons.play_arrow_rounded,
@@ -554,6 +578,79 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                     ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'TASK & WORKSPACE',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF64748B),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                SelectionArea(
+                                  child: Text(
+                                    task.title,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.workspaces_outlined,
+                                      size: 15,
+                                      color: Color(0xFF64748B),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: SelectionArea(
+                                        child: Text(
+                                          wsLabel,
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF475569),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [
+                                    OutlinedButton.icon(
+                                      onPressed: () => _copyText(task.id, 'Task Id'),
+                                      icon: const Icon(Icons.copy_rounded, size: 15),
+                                      label: const Text('Copy Task Id'),
+                                    ),
+                                    OutlinedButton.icon(
+                                      onPressed: () =>
+                                          _copyText(task.projectId, 'Workspace Id'),
+                                      icon: const Icon(
+                                        Icons.content_copy_outlined,
+                                        size: 15,
+                                      ),
+                                      label: const Text('Copy Workspace Id'),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
                         if (task.bodyMarkdown != null &&
                             task.bodyMarkdown!.trim().isNotEmpty) ...[
                           Card(

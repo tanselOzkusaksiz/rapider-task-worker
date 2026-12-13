@@ -581,6 +581,22 @@ class DeliverableContent {
   }
 }
 
+class PaginatedTasksResult {
+  const PaginatedTasksResult({
+    required this.items,
+    required this.totalCount,
+    required this.limit,
+    required this.skip,
+    required this.hasMore,
+  });
+
+  final List<TaskItem> items;
+  final int totalCount;
+  final int limit;
+  final int skip;
+  final bool hasMore;
+}
+
 class OrchestratorOverview {
   const OrchestratorOverview({
     required this.maxConcurrent,
@@ -591,6 +607,12 @@ class OrchestratorOverview {
     required this.totalQueuedCount,
     required this.draftCount,
     required this.onlineWorkersCount,
+    this.queueSkip = 0,
+    this.queueLimit = 20,
+    this.hasMoreQueue = false,
+    this.draftSkip = 0,
+    this.draftLimit = 20,
+    this.hasMoreDrafts = false,
     this.availableModels = const [],
     this.workers = const [],
     this.activeTasks = const [],
@@ -607,6 +629,12 @@ class OrchestratorOverview {
   final int totalQueuedCount;
   final int draftCount;
   final int onlineWorkersCount;
+  final int queueSkip;
+  final int queueLimit;
+  final bool hasMoreQueue;
+  final int draftSkip;
+  final int draftLimit;
+  final bool hasMoreDrafts;
   final List<ModelOption> availableModels;
   final List<WorkerNode> workers;
   final List<TaskItem> activeTasks;
@@ -617,6 +645,27 @@ class OrchestratorOverview {
   factory OrchestratorOverview.fromJson(Map<String, dynamic> json) {
     final stateJson = json['state'] as Map<String, dynamic>? ?? const {};
     final metricsJson = json['metrics'] as Map<String, dynamic>? ?? const {};
+    final qPag = json['queuePagination'] as Map<String, dynamic>?;
+    final dPag = json['draftPagination'] as Map<String, dynamic>?;
+    final parsedNextQueue = (json['nextQueue'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(TaskItem.fromJson)
+        .toList();
+    final parsedDrafts = (json['draftTasks'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(TaskItem.fromJson)
+        .toList();
+    final totalQueuedCount = (qPag?['totalCount'] as num?)?.toInt() ??
+        (metricsJson['totalQueuedCount'] as num?)?.toInt() ??
+        parsedNextQueue.length;
+    final draftCount = (dPag?['totalCount'] as num?)?.toInt() ??
+        (metricsJson['draftCount'] as num?)?.toInt() ??
+        parsedDrafts.length;
+    final qSkip = (qPag?['skip'] as num?)?.toInt() ?? 0;
+    final qLimit = (qPag?['limit'] as num?)?.toInt() ?? 20;
+    final dSkip = (dPag?['skip'] as num?)?.toInt() ?? 0;
+    final dLimit = (dPag?['limit'] as num?)?.toInt() ?? 20;
+
     return OrchestratorOverview(
       maxConcurrent: (metricsJson['maxConcurrent'] as num?)?.toInt() ??
           (stateJson['maxConcurrent'] as num?)?.toInt() ??
@@ -626,10 +675,20 @@ class OrchestratorOverview {
       defaultModel:
           (stateJson['defaultModel'] ?? 'gemini-3.8-flash-medium').toString(),
       activeCount: (metricsJson['activeCount'] as num?)?.toInt() ?? 0,
-      totalQueuedCount: (metricsJson['totalQueuedCount'] as num?)?.toInt() ?? 0,
-      draftCount: (metricsJson['draftCount'] as num?)?.toInt() ?? 0,
+      totalQueuedCount: totalQueuedCount,
+      draftCount: draftCount,
       onlineWorkersCount:
           (metricsJson['onlineWorkersCount'] as num?)?.toInt() ?? 0,
+      queueSkip: qSkip,
+      queueLimit: qLimit,
+      hasMoreQueue: qPag != null
+          ? qPag['hasMore'] == true
+          : (qSkip + parsedNextQueue.length < totalQueuedCount),
+      draftSkip: dSkip,
+      draftLimit: dLimit,
+      hasMoreDrafts: dPag != null
+          ? dPag['hasMore'] == true
+          : (dSkip + parsedDrafts.length < draftCount),
       availableModels: (json['availableModels'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(ModelOption.fromJson)
@@ -642,14 +701,8 @@ class OrchestratorOverview {
           .whereType<Map<String, dynamic>>()
           .map(TaskItem.fromJson)
           .toList(),
-      nextQueue: (json['nextQueue'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(TaskItem.fromJson)
-          .toList(),
-      draftTasks: (json['draftTasks'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(TaskItem.fromJson)
-          .toList(),
+      nextQueue: parsedNextQueue,
+      draftTasks: parsedDrafts,
       workspaces: (json['workspaces'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(WorkspaceInfo.fromJson)

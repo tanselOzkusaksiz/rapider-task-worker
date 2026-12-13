@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
@@ -539,11 +540,14 @@ Generate report.
     await tester.tap(find.text('Markdown Full Width Task'));
     await tester.pumpAndSettle();
 
-    // Markdown rendered (no raw '## Task Description' text) + Card Copy button + Copy Task UUID icon visible
+    // Markdown rendered + Card Copy button + Copy Task Id / Copy Workspace Id in Overview section (not in toolbar)
     expect(find.text('Task Description'), findsOneWidget);
     expect(find.text('Copy Overview & Comments'), findsNothing);
     expect(find.text('Copy'), findsOneWidget);
-    expect(find.byTooltip('Copy Task UUID'), findsOneWidget);
+    expect(find.byTooltip('Copy Task UUID'), findsNothing);
+    expect(find.text('TASK & WORKSPACE'), findsOneWidget);
+    expect(find.text('Copy Task Id'), findsOneWidget);
+    expect(find.text('Copy Workspace Id'), findsOneWidget);
 
     // Toggle Full Width Detail -> hides Queue list
     await tester.tap(find.byTooltip('Full Width Detail'));
@@ -914,5 +918,370 @@ Generate report.
 
     await tester.tap(find.text('Cancel').last);
     await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'TaskActionConfirmDialog shows explanation, Cancel, spinner, error on failure, and success on confirm',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({
+      'rapider_admin_jwt': 'mock-admin-jwt',
+    });
+
+    var controlCalls = 0;
+    var failNextControl = false;
+    Completer<http.Response>? pendingControl;
+
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/admin/task-orchestrator/me')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'isAdmin': true,
+            'userId': 'u-1',
+            'username': 'admin@example.test',
+            'personFullName': 'Admin Operator',
+            'scopes': ['admin'],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/overview')) {
+        return http.Response(
+          jsonEncode({
+            'state': {
+              'maxConcurrent': 5,
+              'paused': false,
+              'hardPaused': false,
+              'defaultModel': 'gemini-3.8-flash-medium',
+            },
+            'availableModels': [],
+            'metrics': {
+              'activeCount': 0,
+              'maxConcurrent': 5,
+              'totalQueuedCount': 1,
+              'draftCount': 0,
+              'onlineWorkersCount': 0,
+            },
+            'activeTasks': [],
+            'nextQueue': [
+              {
+                'id': 'wi-confirm-1',
+                'projectId': 'proj-1',
+                'workspaceName': 'Alpha CRM',
+                'title': 'Confirm Action Task',
+                'status': 'queued',
+                'rank': 1,
+              },
+            ],
+            'draftTasks': [],
+            'workspaces': [
+              {'id': 'proj-1', 'name': 'Alpha CRM', 'isMember': true},
+            ],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/tasks/wi-confirm-1')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'workItem': {
+              'id': 'wi-confirm-1',
+              'projectId': 'proj-1',
+              'title': 'Confirm Action Task',
+              'status': 'queued',
+              'bodyMarkdown': 'Confirm dialog body.',
+            },
+            'workspaceName': 'Alpha CRM',
+            'attempts': [],
+            'aiHistory': [],
+            'events': [],
+            'deliverables': [],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/tasks/wi-confirm-1/control') ||
+          (path == '/work-items/wi-confirm-1' && request.method == 'PATCH')) {
+        if (path.endsWith('/control')) controlCalls++;
+        if (pendingControl != null) {
+          return pendingControl.future;
+        }
+        if (failNextControl) {
+          return http.Response(
+            jsonEncode({'error': {'message': 'Backend temporary error'}}),
+            500,
+          );
+        }
+        return http.Response(jsonEncode({'ok': true}), 200);
+      }
+      return http.Response(
+        jsonEncode({'ok': true, 'history': [], 'workers': [], 'notifications': []}),
+        200,
+      );
+    });
+
+    final repo =
+        TaskManagerRepository(apiService: RapiderApiService(client: mockClient));
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    await tester.pumpWidget(RapiderTaskManagerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Confirm Action Task'));
+    await tester.pumpAndSettle();
+
+    // 1. Click Pause in TaskDetailView toolbar -> opens modal, Cancel aborts cleanly
+    await tester.tap(find.byTooltip('Pause'));
+    await tester.pumpAndSettle();
+    expect(find.text('Pause Queued Task?'), findsOneWidget);
+    expect(find.text('Confirm Pause'), findsOneWidget);
+    await tester.tap(
+      find.descendant(of: find.byType(Dialog), matching: find.text('Cancel')),
+    );
+    await tester.pumpAndSettle();
+    expect(controlCalls, 0);
+    expect(find.text('Pause Queued Task?'), findsNothing);
+
+    // 2. Re-open Pause -> Confirm -> shows spinner while in-flight, then error on 500
+    failNextControl = true;
+    pendingControl = Completer<http.Response>();
+    await tester.tap(find.byTooltip('Pause'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm Pause'));
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Applying action, please wait...'), findsOneWidget);
+
+    pendingControl.complete(
+      http.Response(
+        jsonEncode({'error': {'message': 'Backend temporary error'}}),
+        500,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Backend temporary error'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(controlCalls, 1);
+
+    // 3. Click Retry -> succeeds -> shows success message and auto-closes cleanly
+    failNextControl = false;
+    pendingControl = null;
+    await tester.tap(find.text('Retry'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      find.text('Task paused and moved to STOPPED.'),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.pumpAndSettle();
+    expect(find.text('Pause Queued Task?'), findsNothing);
+    expect(controlCalls, 2);
+  });
+
+  testWidgets(
+      'Queue and History paginate in batches of 20 with Load More and server-side search',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({
+      'rapider_admin_jwt': 'mock-admin-jwt',
+    });
+
+    final allQueued = List.generate(
+      23,
+      (i) => {
+        'id': 'q-${i + 1}',
+        'projectId': 'proj-1',
+        'workspaceName': 'Alpha CRM',
+        'title': 'Queued Task ${(i + 1).toString().padLeft(2, '0')}',
+        'status': 'queued',
+        'rank': i + 1,
+      },
+    );
+    final allHistory = List.generate(
+      22,
+      (i) => {
+        'id': 'h-${i + 1}',
+        'projectId': 'proj-1',
+        'workspaceName': 'Alpha CRM',
+        'title': 'History Task ${(i + 1).toString().padLeft(2, '0')}',
+        'status': 'completed',
+      },
+    );
+
+    final recordedOverviewParams = <Map<String, String>>[];
+    final recordedHistoryParams = <Map<String, String>>[];
+
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      final qp = request.url.queryParameters;
+      if (path.endsWith('/admin/task-orchestrator/me')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'isAdmin': true,
+            'userId': 'u-1',
+            'username': 'admin@example.test',
+            'personFullName': 'Admin Operator',
+            'scopes': ['admin'],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/overview')) {
+        recordedOverviewParams.add(qp);
+        final limit = int.tryParse(qp['queueLimit'] ?? '20') ?? 20;
+        final skip = int.tryParse(qp['queueSkip'] ?? '0') ?? 0;
+        final search = (qp['search'] ?? '').trim().toLowerCase();
+        final filtered = search.isEmpty
+            ? allQueued
+            : allQueued
+                .where((t) =>
+                    t['title'].toString().toLowerCase().contains(search))
+                .toList();
+        final slice = filtered.skip(skip).take(limit).toList();
+        return http.Response(
+          jsonEncode({
+            'state': {
+              'maxConcurrent': 5,
+              'paused': false,
+              'hardPaused': false,
+              'defaultModel': 'gemini-3.8-flash-medium',
+            },
+            'availableModels': [],
+            'metrics': {
+              'activeCount': 0,
+              'maxConcurrent': 5,
+              'totalQueuedCount': filtered.length,
+              'draftCount': 0,
+              'onlineWorkersCount': 0,
+            },
+            'queuePagination': {
+              'limit': limit,
+              'skip': skip,
+              'totalCount': filtered.length,
+              'hasMore': skip + slice.length < filtered.length,
+            },
+            'draftPagination': {
+              'limit': 20,
+              'skip': 0,
+              'totalCount': 0,
+              'hasMore': false,
+            },
+            'activeTasks': [],
+            'nextQueue': slice,
+            'draftTasks': [],
+            'workspaces': [
+              {'id': 'proj-1', 'name': 'Alpha CRM', 'isMember': true},
+            ],
+          }),
+          200,
+        );
+      }
+      if (path.endsWith('/admin/task-orchestrator/history')) {
+        recordedHistoryParams.add(qp);
+        final limit = int.tryParse(qp['limit'] ?? '20') ?? 20;
+        final skip = int.tryParse(qp['skip'] ?? '0') ?? 0;
+        final search = (qp['search'] ?? '').trim().toLowerCase();
+        final filtered = search.isEmpty
+            ? allHistory
+            : allHistory
+                .where((t) =>
+                    t['title'].toString().toLowerCase().contains(search))
+                .toList();
+        final slice = filtered.skip(skip).take(limit).toList();
+        return http.Response(
+          jsonEncode({
+            'count': slice.length,
+            'totalCount': filtered.length,
+            'limit': limit,
+            'skip': skip,
+            'hasMore': skip + slice.length < filtered.length,
+            'history': slice,
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({'ok': true, 'workers': [], 'notifications': []}),
+        200,
+      );
+    });
+
+    final repo =
+        TaskManagerRepository(apiService: RapiderApiService(client: mockClient));
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpWidget(RapiderTaskManagerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    Finder verticalScrollable() => find
+        .byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        )
+        .first;
+
+    // Queue page 1 uses queueLimit=20 and shows Load More (20 of 23)
+    expect(recordedOverviewParams.first['queueLimit'], '20');
+    expect(recordedOverviewParams.first['queueSkip'], '0');
+    expect(find.text('Queued Tasks (20 of 23)'), findsOneWidget);
+    final loadMoreQueueBtn = find.text('Load More (20 of 23)');
+    await tester.scrollUntilVisible(
+      loadMoreQueueBtn,
+      500,
+      scrollable: verticalScrollable(),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(loadMoreQueueBtn);
+    await tester.pumpAndSettle();
+    expect(recordedOverviewParams.last['queueSkip'], '20');
+    expect(recordedOverviewParams.last['queueLimit'], '20');
+    expect(find.text('Queued Task 23'), findsOneWidget);
+
+    // Scroll back up to search bar, verify total header, then search -> backend search with skip=0 and limit=20
+    await tester.scrollUntilVisible(
+      find.byType(TextField),
+      -400,
+      scrollable: verticalScrollable(),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Queued Tasks (23)'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).first, 'Task 22');
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    expect(recordedOverviewParams.last['search'], 'Task 22');
+    expect(recordedOverviewParams.last['queueSkip'], '0');
+    expect(find.text('Queued Tasks (1)'), findsOneWidget);
+    expect(find.text('Queued Task 22'), findsOneWidget);
+
+    // Clear search and switch to History -> shows 20 of 22 + Load More
+    await tester.tap(find.text('Clear all'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.history));
+    await tester.pumpAndSettle();
+    expect(recordedHistoryParams.first['limit'], '20');
+    expect(find.text('Showing 20 of 22 tasks'), findsOneWidget);
+    final loadMoreHistBtn = find.text('Load More (20 of 22)');
+    await tester.scrollUntilVisible(
+      loadMoreHistBtn,
+      500,
+      scrollable: verticalScrollable(),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(loadMoreHistBtn);
+    await tester.pumpAndSettle();
+    expect(recordedHistoryParams.last['skip'], '20');
+    await tester.scrollUntilVisible(
+      find.text('History (22)'),
+      -400,
+      scrollable: verticalScrollable(),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('History (22)'), findsOneWidget);
   });
 }
