@@ -149,7 +149,7 @@ class TaskArtifact {
       ext = name.split('.').last.toLowerCase();
     }
     return TaskArtifact(
-      id: json['id']?.toString(),
+      id: (json['id'] ?? json['fileId'])?.toString(),
       name: name,
       mimeType: json['mimeType']?.toString() ?? json['type']?.toString(),
       extension: ext,

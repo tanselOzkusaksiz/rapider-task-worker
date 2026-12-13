@@ -207,4 +207,201 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(NavigationRail), findsOneWidget);
   });
+
+  test('RapiderApiService falls back to Direct REST when /admin/task-orchestrator/* returns 500',
+      () async {
+    String encodeJwt(Map<String, dynamic> claims) {
+      final header = base64Url.encode(utf8.encode(jsonEncode({'alg': 'HS256', 'typ': 'JWT'}))).replaceAll('=', '');
+      final payload = base64Url.encode(utf8.encode(jsonEncode(claims))).replaceAll('=', '');
+      return '$header.$payload.sig';
+    }
+
+    final adminJwt = encodeJwt({
+      'userId': 'u-admin',
+      'username': 'admin@example.test',
+      'personId': 'p-admin',
+      'personFullName': 'Admin Operator',
+      'scope': ['admin'],
+    });
+    final nonAdminJwt = encodeJwt({
+      'userId': 'u-user',
+      'username': 'user@example.test',
+      'personId': 'p-user',
+      'scope': ['page:read'],
+    });
+
+    final requests = <String>[];
+    var currentStatus = 'queued';
+    final mockClient = MockClient((request) async {
+      final path = request.url.path;
+      requests.add('${request.method} $path');
+
+      if (path.startsWith('/admin/task-orchestrator/')) {
+        return http.Response(
+          jsonEncode({
+            'error': {'statusCode': 500, 'message': 'Internal Server Error'},
+          }),
+          500,
+        );
+      }
+      if (path == '/users/login') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final isNonAdmin = body['username'] == 'user@example.test';
+        return http.Response(
+          jsonEncode({'authenticationToken': isNonAdmin ? nonAdminJwt : adminJwt}),
+          200,
+        );
+      }
+      if (path == '/users/people') {
+        return http.Response(
+          jsonEncode([
+            {'id': 'p-admin'},
+          ]),
+          200,
+        );
+      }
+      if (path == '/users/change-active-person') {
+        final auth = request.headers['Authorization'] ?? '';
+        return http.Response(jsonEncode({'authenticationToken': auth}), 200);
+      }
+      if (path == '/users/change-active-project') {
+        return http.Response(jsonEncode({'authenticationToken': adminJwt}), 200);
+      }
+      if (path == '/projects') {
+        return http.Response(
+          jsonEncode([
+            {'id': 'proj-1', 'name': 'Alpha CRM', 'key': 'alpha-crm', 'createdById': 'p-admin'},
+          ]),
+          200,
+        );
+      }
+      if (path == '/person-projects') {
+        return http.Response(
+          jsonEncode([
+            {'projectId': 'proj-1', 'personId': 'p-admin'},
+          ]),
+          200,
+        );
+      }
+      if (path == '/work-items' && request.method == 'GET') {
+        return http.Response(
+          jsonEncode([
+            {
+              'id': 'wi-1',
+              'projectId': 'proj-1',
+              'title': 'Existing Direct REST Task',
+              'status': currentStatus,
+              'priority': 2,
+              'queueOrder': 1000,
+            },
+          ]),
+          200,
+        );
+      }
+      if (path == '/work-items' && request.method == 'POST') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(body.containsKey('projectId'), isFalse);
+        return http.Response(
+          jsonEncode({
+            'id': 'wi-new',
+            'projectId': 'proj-1',
+            'title': body['title'],
+            'status': body['status'],
+            'priority': body['priority'],
+          }),
+          200,
+        );
+      }
+      if (path == '/work-items/wi-1' && request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'id': 'wi-1',
+            'projectId': 'proj-1',
+            'title': 'Existing Direct REST Task',
+            'status': currentStatus,
+            'bodyMarkdown': 'Task details body',
+          }),
+          200,
+        );
+      }
+      if (path == '/work-items/wi-1' && request.method == 'PATCH') {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        currentStatus = (body['status'] ?? currentStatus).toString();
+        return http.Response('', 204);
+      }
+      if (path == '/work-item-events') {
+        return http.Response(
+          jsonEncode([
+            {
+              'id': 'ev-1',
+              'eventType': 'comment',
+              'data': {'bodyMarkdown': 'Started direct REST check', 'actorName': 'Admin'},
+            },
+          ]),
+          200,
+        );
+      }
+      if (path == '/projects/proj-1') {
+        return http.Response(jsonEncode({'id': 'proj-1', 'name': 'Alpha CRM'}), 200);
+      }
+      return http.Response(jsonEncode({}), 200);
+    });
+
+    final api = RapiderApiService(client: mockClient);
+
+    // 1. Admin sign-in succeeds via Direct REST fallback
+    final session = await api.signIn(
+      serverUrl: 'https://dev.api.rappider.com',
+      username: 'admin@example.test',
+      password: 'secret',
+    );
+    expect(session.profile.scopes, contains('admin'));
+    expect(session.profile.personFullName, 'Admin Operator');
+
+    // 2. Non-admin still rejected with 403
+    await expectLater(
+      () => api.signIn(
+        serverUrl: 'https://dev.api.rappider.com',
+        username: 'user@example.test',
+        password: 'secret',
+      ),
+      throwsA(
+        isA<RapiderApiException>().having((e) => e.statusCode, 'statusCode', 403),
+      ),
+    );
+
+    // 3. Overview, createTask, controlTask, fetchTaskDetails all succeed
+    final overview = await api.fetchOverview(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: session.token,
+    );
+    expect(overview.workspaces.first.name, 'Alpha CRM');
+    expect(overview.nextQueue.first.title, 'Existing Direct REST Task');
+
+    final created = await api.createTask(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: session.token,
+      projectId: 'proj-1',
+      title: 'Fallback Created Task',
+      bodyMarkdown: 'Body',
+    );
+    expect(created.id, 'wi-new');
+    expect(created.projectId, 'proj-1');
+
+    await api.controlTask(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: session.token,
+      workItemId: 'wi-1',
+      action: 'stop',
+    );
+    expect(currentStatus, 'stopped');
+
+    final details = await api.fetchTaskDetails(
+      serverUrl: 'https://dev.api.rappider.com',
+      token: session.token,
+      workItemId: 'wi-1',
+    );
+    expect(details.workspaceName, 'Alpha CRM');
+    expect(details.events.length, 1);
+  });
 }

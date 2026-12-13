@@ -17,6 +17,189 @@ class RapiderApiService {
 
   final http.Client _client;
 
+  static const _fallbackModels = <Map<String, dynamic>>[
+    {'id': 'gemini-3.8-flash-medium', 'label': 'Gemini 3.8 Flash (Medium)'},
+    {'id': 'gemini-4-hydrogen-high', 'label': 'Gemini 4 Hydrogen (High)'},
+    {'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'},
+    {'id': 'claude-sonnet-5-5-medium', 'label': 'Claude Sonnet 5.5 (Medium)'},
+    {'id': 'claude-opus-5-5-medium', 'label': 'Claude Opus 5.5 (Medium)'},
+  ];
+
+  bool _shouldFallbackToDirectRest(RapiderApiException e) =>
+      e.statusCode != null && (e.statusCode == 404 || e.statusCode! >= 500);
+
+  String _stripBearer(String token) =>
+      token.trim().replaceFirst(RegExp(r'^Bearer\s+', caseSensitive: false), '').trim();
+
+  Map<String, dynamic> _decodeJwtPayload(String token) {
+    final bare = _stripBearer(token);
+    final parts = bare.split('.');
+    if (parts.length < 2) {
+      throw RapiderApiException('Invalid authentication token format.', statusCode: 401);
+    }
+    try {
+      final decoded = utf8.decode(base64Url.decode(base64Url.normalize(parts[1])));
+      final parsed = jsonDecode(decoded);
+      if (parsed is Map<String, dynamic>) return parsed;
+    } catch (_) {}
+    throw RapiderApiException('Failed to decode authentication token.', statusCode: 401);
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchListJson(
+    String baseUrl,
+    String path, {
+    required String token,
+    Map<String, dynamic>? filter,
+  }) async {
+    final res = await _requestJson(
+      'GET',
+      baseUrl,
+      path,
+      token: token,
+      query: filter != null ? {'filter': jsonEncode(filter)} : null,
+    );
+    return (res['data'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<String> _acquireProjectScopedToken({
+    required String serverUrl,
+    required String token,
+    required String projectId,
+  }) async {
+    final bareToken = _stripBearer(token);
+    try {
+      final res = await _requestJson(
+        'POST',
+        serverUrl,
+        '/users/change-active-project',
+        token: bareToken,
+        body: {'projectId': projectId},
+      );
+      final nextTok = (res['authenticationToken'] ?? '').toString();
+      if (nextTok.isNotEmpty) return nextTok;
+      return bareToken;
+    } on RapiderApiException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 403) {
+        try {
+          final adminRes = await _requestJson(
+            'POST',
+            serverUrl,
+            '/admin/users/change-active-project',
+            token: bareToken,
+            body: {'projectId': projectId},
+          );
+          final nextTok = (adminRes['authenticationToken'] ?? '').toString();
+          if (nextTok.isNotEmpty) return nextTok;
+        } catch (_) {}
+      }
+      return bareToken;
+    }
+  }
+
+  double _effectiveQueueOrder(Map<String, dynamic> item) {
+    final q = item['queueOrder'];
+    if (q is num && q.isFinite) return q.toDouble();
+    for (final key in const ['occurredAt', 'createdDate']) {
+      final raw = item[key]?.toString();
+      if (raw != null && raw.isNotEmpty) {
+        final dt = DateTime.tryParse(raw);
+        if (dt != null) return dt.millisecondsSinceEpoch.toDouble();
+      }
+    }
+    return DateTime.now().millisecondsSinceEpoch.toDouble();
+  }
+
+  Future<double> _computeTopQueueOrder(String serverUrl, String token) async {
+    try {
+      final existing = await _fetchListJson(
+        serverUrl,
+        '/work-items',
+        token: token,
+        filter: {
+          'where': {
+            'kind': 'task',
+            'status': {
+              'inq': ['open', 'queued'],
+            },
+          },
+          'fields': {'queueOrder': true, 'createdDate': true, 'occurredAt': true},
+          'limit': 100,
+        },
+      );
+      if (existing.isEmpty) return 1000.0;
+      var minOrder = _effectiveQueueOrder(existing.first);
+      for (final item in existing.skip(1)) {
+        final ord = _effectiveQueueOrder(item);
+        if (ord < minOrder) minOrder = ord;
+      }
+      return minOrder - 1000.0;
+    } catch (_) {
+      return 1000.0;
+    }
+  }
+
+  Future<({List<WorkspaceInfo> workspaces, Set<String> myProjectIds, Map<String, String> names})>
+      _loadWorkspacesDirect(String serverUrl, String token, String? personId) async {
+    final projectsFuture = _fetchListJson(
+      serverUrl,
+      '/projects',
+      token: token,
+      filter: {
+        'fields': {'id': true, 'name': true, 'key': true, 'createdById': true},
+        'order': ['name ASC'],
+        'limit': 250,
+      },
+    );
+    final membershipsFuture = (personId != null && personId.isNotEmpty)
+        ? _fetchListJson(
+            serverUrl,
+            '/person-projects',
+            token: token,
+            filter: {
+              'where': {'personId': personId},
+              'limit': 500,
+            },
+          ).catchError((_) => <Map<String, dynamic>>[])
+        : Future.value(<Map<String, dynamic>>[]);
+
+    final results = await Future.wait([projectsFuture, membershipsFuture]);
+    final projects = results[0];
+    final memberships = results[1];
+
+    final myIds = <String>{};
+    for (final m in memberships) {
+      final pid = m['projectId']?.toString();
+      if (pid != null && pid.isNotEmpty) myIds.add(pid);
+    }
+    for (final p in projects) {
+      final pid = p['id']?.toString();
+      final createdById = p['createdById']?.toString();
+      if (pid != null && pid.isNotEmpty && personId != null && createdById == personId) {
+        myIds.add(pid);
+      }
+    }
+
+    final names = <String, String>{};
+    final workspaces = <WorkspaceInfo>[];
+    for (final p in projects) {
+      final id = (p['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final name = (p['name'] ?? id).toString();
+      names[id] = name;
+      workspaces.add(
+        WorkspaceInfo(
+          id: id,
+          name: name,
+          key: p['key']?.toString(),
+          isMember: myIds.contains(id),
+        ),
+      );
+    }
+    return (workspaces: workspaces, myProjectIds: myIds, names: names);
+  }
+
   Uri _buildUri(String baseUrl, String path, [Map<String, String>? query]) {
     final cleanBase = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final cleanPath = path.startsWith('/') ? path : '/$path';
@@ -127,13 +310,36 @@ class RapiderApiService {
     required String serverUrl,
     required String token,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/me',
-      token: token,
-    );
-    return AdminProfile.fromJson(json);
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/me',
+        token: token,
+      );
+      return AdminProfile.fromJson(json);
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      // Verify token is still valid live against /users/people
+      await _requestJson('GET', serverUrl, '/users/people', token: token);
+      final claims = _decodeJwtPayload(token);
+      final scopes = (claims['scope'] as List<dynamic>? ?? const [])
+          .map((s) => s.toString())
+          .toList();
+      if (!scopes.contains('admin')) {
+        throw RapiderApiException(
+          'Admin permission scope is required to access the Task Orchestrator Admin API.',
+          statusCode: 403,
+        );
+      }
+      return AdminProfile(
+        userId: (claims['userId'] ?? '').toString(),
+        username: (claims['username'] ?? '').toString(),
+        personId: claims['personId']?.toString(),
+        personFullName: claims['personFullName']?.toString(),
+        scopes: scopes,
+      );
+    }
   }
 
   Future<OrchestratorOverview> fetchOverview({
@@ -143,19 +349,99 @@ class RapiderApiService {
     String? projectId,
     int queueLimit = 50,
   }) async {
-    final query = <String, String>{
-      'queueLimit': '$queueLimit',
-      'workspaceScope': workspaceScope,
-      if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
-    };
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/overview',
-      token: token,
-      query: query,
-    );
-    return OrchestratorOverview.fromJson(json);
+    try {
+      final query = <String, String>{
+        'queueLimit': '$queueLimit',
+        'workspaceScope': workspaceScope,
+        if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+      };
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/overview',
+        token: token,
+        query: query,
+      );
+      return OrchestratorOverview.fromJson(json);
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final claims = _decodeJwtPayload(token);
+      final personId = claims['personId']?.toString();
+      final scopeMode =
+          workspaceScope.toLowerCase() == 'mine' ? 'mine' : 'all';
+      final filterPid = (projectId ?? '').trim();
+
+      final wsFuture = _loadWorkspacesDirect(serverUrl, token, personId);
+      final tasksFuture = _fetchListJson(
+        serverUrl,
+        '/work-items',
+        token: token,
+        filter: {
+          'where': {'kind': 'task'},
+          'order': ['updatedDate DESC'],
+          'limit': 200,
+        },
+      );
+      final wsRes = await wsFuture;
+      final rawTasks = await tasksFuture;
+
+      bool matchesScope(String? pid) {
+        if (filterPid.isNotEmpty) return pid == filterPid;
+        if (scopeMode == 'mine' && wsRes.myProjectIds.isNotEmpty) {
+          return pid != null && wsRes.myProjectIds.contains(pid);
+        }
+        return true;
+      }
+
+      final activeRaw = <Map<String, dynamic>>[];
+      final queuedRaw = <Map<String, dynamic>>[];
+      final draftRaw = <Map<String, dynamic>>[];
+
+      for (final raw in rawTasks) {
+        final pid = raw['projectId']?.toString();
+        if (!matchesScope(pid)) continue;
+        final enriched = <String, dynamic>{
+          ...raw,
+          if (pid != null && wsRes.names.containsKey(pid))
+            'workspaceName': wsRes.names[pid],
+        };
+        final st = (enriched['status'] ?? 'open').toString().toLowerCase();
+        if (st == 'running') {
+          activeRaw.add(enriched);
+        } else if (st == 'open' || st == 'queued') {
+          queuedRaw.add(enriched);
+        } else if (st == 'draft' || st == 'on_hold' || st == 'stopped') {
+          draftRaw.add(enriched);
+        }
+      }
+
+      queuedRaw.sort((a, b) {
+        final cmp = _effectiveQueueOrder(a).compareTo(_effectiveQueueOrder(b));
+        if (cmp != 0) return cmp;
+        return (a['id'] ?? '').toString().compareTo((b['id'] ?? '').toString());
+      });
+
+      final nextQueue = <TaskItem>[];
+      for (var i = 0; i < queuedRaw.length && i < queueLimit; i++) {
+        nextQueue.add(TaskItem.fromJson({...queuedRaw[i], 'rank': i + 1}));
+      }
+
+      return OrchestratorOverview(
+        maxConcurrent: 5,
+        paused: false,
+        hardPaused: false,
+        defaultModel: 'gemini-3.8-flash-medium',
+        activeCount: activeRaw.length,
+        totalQueuedCount: queuedRaw.length,
+        draftCount: draftRaw.length,
+        onlineWorkersCount: 0,
+        availableModels: _fallbackModels.map(ModelOption.fromJson).toList(),
+        activeTasks: activeRaw.map(TaskItem.fromJson).toList(),
+        nextQueue: nextQueue,
+        draftTasks: draftRaw.map(TaskItem.fromJson).toList(),
+        workspaces: wsRes.workspaces,
+      );
+    }
   }
 
   Future<List<TaskItem>> fetchHistory({
@@ -165,22 +451,76 @@ class RapiderApiService {
     String? projectId,
     int limit = 30,
   }) async {
-    final query = <String, String>{
-      'limit': '$limit',
-      'workspaceScope': workspaceScope,
-      if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
-    };
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/history',
-      token: token,
-      query: query,
-    );
-    return (json['history'] as List<dynamic>? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .map(TaskItem.fromJson)
-        .toList();
+    try {
+      final query = <String, String>{
+        'limit': '$limit',
+        'workspaceScope': workspaceScope,
+        if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+      };
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/history',
+        token: token,
+        query: query,
+      );
+      return (json['history'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TaskItem.fromJson)
+          .toList();
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final claims = _decodeJwtPayload(token);
+      final personId = claims['personId']?.toString();
+      final scopeMode =
+          workspaceScope.toLowerCase() == 'mine' ? 'mine' : 'all';
+      final filterPid = (projectId ?? '').trim();
+
+      final wsRes = await _loadWorkspacesDirect(serverUrl, token, personId);
+      final rawTasks = await _fetchListJson(
+        serverUrl,
+        '/work-items',
+        token: token,
+        filter: {
+          'where': {
+            'kind': 'task',
+            'status': {
+              'inq': [
+                'resolved',
+                'completed',
+                'pending',
+                'failed',
+                'rejected',
+                'cancelled',
+                'stopped',
+                'lost',
+              ],
+            },
+          },
+          'order': ['updatedDate DESC'],
+          'limit': limit * 2,
+        },
+      );
+
+      final out = <TaskItem>[];
+      for (final raw in rawTasks) {
+        final pid = raw['projectId']?.toString();
+        if (filterPid.isNotEmpty) {
+          if (pid != filterPid) continue;
+        } else if (scopeMode == 'mine' && wsRes.myProjectIds.isNotEmpty) {
+          if (pid == null || !wsRes.myProjectIds.contains(pid)) continue;
+        }
+        out.add(
+          TaskItem.fromJson({
+            ...raw,
+            if (pid != null && wsRes.names.containsKey(pid))
+              'workspaceName': wsRes.names[pid],
+          }),
+        );
+        if (out.length >= limit) break;
+      }
+      return out;
+    }
   }
 
   Future<TaskDetailResponse> fetchTaskDetails({
@@ -188,13 +528,62 @@ class RapiderApiService {
     required String token,
     required String workItemId,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}',
-      token: token,
-    );
-    return TaskDetailResponse.fromJson(json);
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}',
+        token: token,
+      );
+      return TaskDetailResponse.fromJson(json);
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final wiFuture = _requestJson(
+        'GET',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+      );
+      final eventsFuture = _fetchListJson(
+        serverUrl,
+        '/work-item-events',
+        token: token,
+        filter: {
+          'where': {'workItemId': workItemId},
+          'order': ['sequence ASC'],
+          'limit': 200,
+        },
+      ).catchError((_) => <Map<String, dynamic>>[]);
+
+      final wiJson = await wiFuture;
+      final eventsRaw = await eventsFuture;
+      final pid = (wiJson['projectId'] ?? '').toString();
+      var wsName = pid;
+      if (pid.isNotEmpty) {
+        try {
+          final proj = await _requestJson(
+            'GET',
+            serverUrl,
+            '/projects/${Uri.encodeComponent(pid)}',
+            token: token,
+          );
+          final n = proj['name']?.toString();
+          if (n != null && n.isNotEmpty) wsName = n;
+        } catch (_) {}
+      }
+
+      final taskItem = TaskItem.fromJson({
+        ...wiJson,
+        'workspaceName': wsName,
+      });
+      return TaskDetailResponse(
+        workItem: taskItem,
+        workspaceName: wsName,
+        aiHistory: taskItem.aiHistory,
+        events: eventsRaw.map(TaskEventItem.fromJson).toList(),
+        deliverables: taskItem.deliverables,
+      );
+    }
   }
 
   Future<TaskItem> createTask({
@@ -209,26 +598,61 @@ class RapiderApiService {
     String? preferredModel,
     List<String>? requiredLabels,
   }) async {
-    final json = await _requestJson(
-      'POST',
-      serverUrl,
-      '/admin/task-orchestrator/queue/tasks',
-      token: token,
-      body: {
-        'projectId': projectId,
-        'title': title,
-        'summary': title,
-        'bodyMarkdown': bodyMarkdown.isNotEmpty ? bodyMarkdown : title,
-        'priority': priority,
-        'pinToTop': pinToTop,
-        'startImmediately': startImmediately,
-        if (preferredModel != null && preferredModel.isNotEmpty)
-          'preferredModel': preferredModel,
-        if (requiredLabels != null && requiredLabels.isNotEmpty)
-          'requiredLabels': requiredLabels,
-      },
-    );
-    return TaskItem.fromJson(json['workItem'] as Map<String, dynamic>? ?? const {});
+    try {
+      final json = await _requestJson(
+        'POST',
+        serverUrl,
+        '/admin/task-orchestrator/queue/tasks',
+        token: token,
+        body: {
+          'projectId': projectId,
+          'title': title,
+          'summary': title,
+          'bodyMarkdown': bodyMarkdown.isNotEmpty ? bodyMarkdown : title,
+          'priority': priority,
+          'pinToTop': pinToTop,
+          'startImmediately': startImmediately,
+          if (preferredModel != null && preferredModel.isNotEmpty)
+            'preferredModel': preferredModel,
+          if (requiredLabels != null && requiredLabels.isNotEmpty)
+            'requiredLabels': requiredLabels,
+        },
+      );
+      return TaskItem.fromJson(json['workItem'] as Map<String, dynamic>? ?? const {});
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final projectToken = await _acquireProjectScopedToken(
+        serverUrl: serverUrl,
+        token: token,
+        projectId: projectId,
+      );
+      final queueOrder = pinToTop
+          ? await _computeTopQueueOrder(serverUrl, token)
+          : DateTime.now().millisecondsSinceEpoch.toDouble();
+      final created = await _requestJson(
+        'POST',
+        serverUrl,
+        '/work-items',
+        token: projectToken,
+        body: {
+          'title': title,
+          'summary': title,
+          'bodyMarkdown': bodyMarkdown.isNotEmpty ? bodyMarkdown : title,
+          'kind': 'task',
+          'status': startImmediately ? 'queued' : 'draft',
+          'priority': priority,
+          'queueOrder': queueOrder,
+          if (preferredModel != null && preferredModel.isNotEmpty)
+            'preferredModel': preferredModel,
+          if (requiredLabels != null && requiredLabels.isNotEmpty)
+            'requiredLabels': requiredLabels,
+        },
+      );
+      return TaskItem.fromJson({
+        ...created,
+        'projectId': created['projectId'] ?? projectId,
+      });
+    }
   }
 
   Future<void> controlTask({
@@ -238,16 +662,54 @@ class RapiderApiService {
     required String action,
     String? reason,
   }) async {
-    await _requestJson(
-      'POST',
-      serverUrl,
-      '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/control',
-      token: token,
-      body: {
-        'action': action,
-        if (reason != null && reason.isNotEmpty) 'reason': reason,
-      },
-    );
+    try {
+      await _requestJson(
+        'POST',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/control',
+        token: token,
+        body: {
+          'action': action,
+          if (reason != null && reason.isNotEmpty) 'reason': reason,
+        },
+      );
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final normalized = action.trim().toLowerCase();
+      late final Map<String, dynamic> patch;
+      switch (normalized) {
+        case 'start':
+        case 'requeue':
+          patch = {'status': 'queued', 'needsAttention': false};
+          break;
+        case 'start_top':
+        case 'requeue_top':
+        case 'pin_top':
+          final topOrder = await _computeTopQueueOrder(serverUrl, token);
+          patch = {
+            'status': 'queued',
+            'needsAttention': false,
+            'queueOrder': topOrder,
+          };
+          break;
+        case 'stop':
+        case 'kill':
+          patch = {'status': 'stopped', 'needsAttention': false};
+          break;
+        case 'cancel':
+          patch = {'status': 'cancelled', 'needsAttention': false};
+          break;
+        default:
+          rethrow;
+      }
+      await _requestJson(
+        'PATCH',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+        body: patch,
+      );
+    }
   }
 
   Future<void> reorderQueue({
@@ -255,13 +717,26 @@ class RapiderApiService {
     required String token,
     required List<String> orderedWorkItemIds,
   }) async {
-    await _requestJson(
-      'PATCH',
-      serverUrl,
-      '/admin/task-orchestrator/queue/reorder',
-      token: token,
-      body: {'orderedWorkItemIds': orderedWorkItemIds},
-    );
+    try {
+      await _requestJson(
+        'PATCH',
+        serverUrl,
+        '/admin/task-orchestrator/queue/reorder',
+        token: token,
+        body: {'orderedWorkItemIds': orderedWorkItemIds},
+      );
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      for (var i = 0; i < orderedWorkItemIds.length; i++) {
+        await _requestJson(
+          'PATCH',
+          serverUrl,
+          '/work-items/${Uri.encodeComponent(orderedWorkItemIds[i])}',
+          token: token,
+          body: {'queueOrder': (i + 1) * 1000},
+        );
+      }
+    }
   }
 
   Future<void> updateTaskModel({
@@ -270,13 +745,24 @@ class RapiderApiService {
     required String workItemId,
     String? preferredModel,
   }) async {
-    await _requestJson(
-      'PATCH',
-      serverUrl,
-      '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/model',
-      token: token,
-      body: {'preferredModel': preferredModel},
-    );
+    try {
+      await _requestJson(
+        'PATCH',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/model',
+        token: token,
+        body: {'preferredModel': preferredModel},
+      );
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      await _requestJson(
+        'PATCH',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+        body: {'preferredModel': preferredModel ?? ''},
+      );
+    }
   }
 
   Future<void> updateGlobalConfig({
@@ -308,17 +794,22 @@ class RapiderApiService {
     required String type,
     String? runId,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/logs',
-      token: token,
-      query: {
-        'type': type,
-        if (runId != null && runId.isNotEmpty) 'runId': runId,
-      },
-    );
-    return (json['content'] ?? '').toString();
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/logs',
+        token: token,
+        query: {
+          'type': type,
+          if (runId != null && runId.isNotEmpty) 'runId': runId,
+        },
+      );
+      return (json['content'] ?? '').toString();
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      return 'Live orchestrator logs are unavailable in Direct-REST fallback mode.';
+    }
   }
 
   Future<DeliverableContent> fetchDeliverableContent({
@@ -327,29 +818,102 @@ class RapiderApiService {
     required String workItemId,
     required String fileId,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/deliverables/${Uri.encodeComponent(fileId)}/content',
-      token: token,
-    );
-    return DeliverableContent.fromJson(json);
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/tasks/${Uri.encodeComponent(workItemId)}/deliverables/${Uri.encodeComponent(fileId)}/content',
+        token: token,
+      );
+      return DeliverableContent.fromJson(json);
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      final wi = await _requestJson(
+        'GET',
+        serverUrl,
+        '/work-items/${Uri.encodeComponent(workItemId)}',
+        token: token,
+      );
+      final pid = (wi['projectId'] ?? '').toString();
+      Map<String, dynamic>? matchedRef;
+      for (final raw in (wi['contextRefs'] as List<dynamic>? ?? const [])) {
+        if (raw is Map<String, dynamic> &&
+            (raw['id']?.toString() == fileId || raw['fileId']?.toString() == fileId)) {
+          matchedRef = raw;
+          break;
+        }
+      }
+      final projectToken = pid.isNotEmpty
+          ? await _acquireProjectScopedToken(
+              serverUrl: serverUrl,
+              token: token,
+              projectId: pid,
+            )
+          : token;
+      final dlJson = await _requestJson(
+        'GET',
+        serverUrl,
+        '/file-management/download-private-project-file-by-id/${Uri.encodeComponent(fileId)}',
+        token: projectToken,
+      );
+      final downloadUrl = (dlJson['downloadUrl'] ?? '').toString();
+      if (downloadUrl.isEmpty) {
+        throw RapiderApiException('Deliverable download URL not available.');
+      }
+      final fileRes = await _client.get(Uri.parse(downloadUrl));
+      if (fileRes.statusCode < 200 || fileRes.statusCode >= 300) {
+        throw RapiderApiException(
+          'Failed to download deliverable (HTTP ${fileRes.statusCode}).',
+          statusCode: fileRes.statusCode,
+        );
+      }
+      final bytes = fileRes.bodyBytes;
+      final fileName =
+          (matchedRef?['name'] ?? matchedRef?['fileName'] ?? fileId).toString();
+      final ext = (matchedRef?['extension']?.toString() ??
+              (fileName.contains('.') ? fileName.split('.').last : ''))
+          .toLowerCase();
+      final mimeType =
+          (matchedRef?['mimeType'] ?? fileRes.headers['content-type'] ?? 'application/octet-stream')
+              .toString();
+      String? textContent;
+      if (const {'txt', 'md', 'markdown', 'html', 'htm', 'json', 'csv', 'log', 'yaml', 'yml'}
+              .contains(ext) ||
+          mimeType.startsWith('text/') ||
+          mimeType.contains('json')) {
+        textContent = utf8.decode(bytes, allowMalformed: true);
+      }
+      return DeliverableContent(
+        id: fileId,
+        fileName: fileName,
+        mimeType: mimeType,
+        extension: ext,
+        size: bytes.length,
+        contentBase64: base64Encode(bytes),
+        textContent: textContent,
+      );
+    }
   }
 
   Future<List<WorkerNode>> fetchWorkers({
     required String serverUrl,
     required String token,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/workers',
-      token: token,
-    );
-    return (json['workers'] as List<dynamic>? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .map(WorkerNode.fromJson)
-        .toList();
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/workers',
+        token: token,
+      );
+      return (json['workers'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(WorkerNode.fromJson)
+          .toList();
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      return const [];
+    }
   }
 
   Future<void> setWorkerDrain({
@@ -372,17 +936,22 @@ class RapiderApiService {
     required String token,
     int limit = 30,
   }) async {
-    final json = await _requestJson(
-      'GET',
-      serverUrl,
-      '/admin/task-orchestrator/notifications/outbox',
-      token: token,
-      query: {'limit': '$limit'},
-    );
-    return (json['notifications'] as List<dynamic>? ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .map(OutboxNotification.fromJson)
-        .toList();
+    try {
+      final json = await _requestJson(
+        'GET',
+        serverUrl,
+        '/admin/task-orchestrator/notifications/outbox',
+        token: token,
+        query: {'limit': '$limit'},
+      );
+      return (json['notifications'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(OutboxNotification.fromJson)
+          .toList();
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+      return const [];
+    }
   }
 
   Future<void> registerDeviceToken({
@@ -392,16 +961,20 @@ class RapiderApiService {
     required String platform,
     String? deviceName,
   }) async {
-    await _requestJson(
-      'POST',
-      serverUrl,
-      '/admin/task-orchestrator/devices/register',
-      token: token,
-      body: {
-        'token': deviceToken,
-        'platform': platform,
-        if (deviceName != null && deviceName.isNotEmpty) 'deviceName': deviceName,
-      },
-    );
+    try {
+      await _requestJson(
+        'POST',
+        serverUrl,
+        '/admin/task-orchestrator/devices/register',
+        token: token,
+        body: {
+          'token': deviceToken,
+          'platform': platform,
+          if (deviceName != null && deviceName.isNotEmpty) 'deviceName': deviceName,
+        },
+      );
+    } on RapiderApiException catch (e) {
+      if (!_shouldFallbackToDirectRest(e)) rethrow;
+    }
   }
 }
