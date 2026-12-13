@@ -584,13 +584,84 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
-                                  'TASK & WORKSPACE',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: Color(0xFF64748B),
-                                  ),
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    const Text(
+                                      'TASK & WORKSPACE',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: Color(0xFF64748B),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Align(
+                                        alignment: Alignment.centerRight,
+                                        child: Wrap(
+                                          alignment: WrapAlignment.end,
+                                          spacing: 4,
+                                          runSpacing: 2,
+                                          children: [
+                                            TextButton.icon(
+                                              onPressed: () =>
+                                                  _copyText(task.id, 'Task Id'),
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 4,
+                                                ),
+                                                textStyle: const TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              icon: const Icon(
+                                                Icons.copy_rounded,
+                                                size: 13.5,
+                                              ),
+                                              label: const Text('Copy Task Id'),
+                                            ),
+                                            TextButton.icon(
+                                              onPressed: () => _copyText(
+                                                task.projectId,
+                                                'Workspace Id',
+                                              ),
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 4,
+                                                ),
+                                                textStyle: const TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              icon: const Icon(
+                                                Icons.content_copy_outlined,
+                                                size: 13.5,
+                                              ),
+                                              label: const Text(
+                                                  'Copy Workspace Id'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                                 const SizedBox(height: 8),
                                 SelectionArea(
@@ -622,27 +693,6 @@ class _TaskDetailViewState extends State<TaskDetailView> {
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    OutlinedButton.icon(
-                                      onPressed: () => _copyText(task.id, 'Task Id'),
-                                      icon: const Icon(Icons.copy_rounded, size: 15),
-                                      label: const Text('Copy Task Id'),
-                                    ),
-                                    OutlinedButton.icon(
-                                      onPressed: () =>
-                                          _copyText(task.projectId, 'Workspace Id'),
-                                      icon: const Icon(
-                                        Icons.content_copy_outlined,
-                                        size: 15,
-                                      ),
-                                      label: const Text('Copy Workspace Id'),
                                     ),
                                   ],
                                 ),
